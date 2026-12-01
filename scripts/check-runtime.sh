@@ -53,6 +53,27 @@ done < <(find "$ROOTFS/usr/bin" "$ROOTFS/usr/sbin" "$ROOTFS/usr/lib" \
 note "ELF files checked" "$checked"
 if [ "$missing" -ne 0 ]; then echo "  $missing unresolved libraries"; fail=1; fi
 
+echo "== pruning and licences"
+if find "$ROOTFS/opt/opencode/node_modules" -name '*.d.ts' -print -quit 2>/dev/null | grep -q .; then
+  note "node_modules/*.d.ts" PRESENT; fail=1
+else
+  note "node_modules/*.d.ts" ABSENT
+fi
+if find "$ROOTFS/opt/opencode/node_modules" -path '*/7zip-bin/*' -type f \
+    ! -path '*/7zip-bin/linux/arm64/*' -print -quit 2>/dev/null | grep -q .; then
+  note "7zip-bin foreign platforms" PRESENT; fail=1
+else
+  note "7zip-bin foreign platforms" ABSENT
+fi
+for f in usr/share/common-licenses/GPL-2 usr/share/common-licenses/GPL-3; do
+  if [ -f "$ROOTFS/$f" ]; then note "$f" OK; else note "$f" MISSING; fail=1; fi
+done
+if find "$ROOTFS/usr/share/doc" -name copyright -print -quit 2>/dev/null | grep -q .; then
+  note "usr/share/doc/*/copyright" OK
+else
+  note "usr/share/doc/*/copyright" MISSING; fail=1
+fi
+
 echo "== host smoke test (guest binaries run natively on arm64)"
 NODE="$ROOTFS/opt/node/bin/node"
 if "$NODE" --version >/dev/null 2>&1; then note "node" "$("$NODE" --version)"; else note "node" FAILED; fail=1; fi

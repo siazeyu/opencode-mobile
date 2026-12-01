@@ -10,6 +10,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermission
 
@@ -19,6 +20,12 @@ import java.nio.file.attribute.PosixFilePermission
  */
 object TarExtractor {
 
+    /** 128 KiB keeps the 270 MB opencode binary from crawling through 8 KiB copies. */
+    private const val COPY_BUFFER_BYTES = 128 * 1024
+
+    /** 0644 is what the filesystem already produces; skip the extra chmod syscall. */
+    private const val MODE_DEFAULT_FILE = 0x1A4
+
     fun extractXz(
         input: InputStream,
         destination: File,
@@ -27,6 +34,15 @@ object TarExtractor {
     ) {
         destination.mkdirs()
         val root = destination.toPath().toAbsolutePath().normalize()
+        // Every entry belongs to an already-created directory; remembering them
+        // avoids tens of thousands of redundant stat/mkdir calls.
+        val createdDirs = HashSet<Path>()
+
+        fun ensureDir(path: Path) {
+            if (createdDirs.contains(path)) return
+            Files.createDirectories(path)
+            createdDirs.add(path)
+        }
 
         BufferedInputStream(input, 1 shl 20).use { buffered ->
             XZCompressorInputStream(buffered, true).use { xz ->
@@ -50,11 +66,11 @@ object TarExtractor {
 
                             when {
                                 entry.isDirectory -> {
-                                    Files.createDirectories(target)
+                                    ensureDir(target)
                                 }
 
                                 entry.isSymbolicLink -> {
-                                    Files.createDirectories(target.parent)
+                                    target.parent?.let { ensureDir(it) }
                                     runCatching { Files.deleteIfExists(target) }
                                     // NIO symlinks are supported on Android 8+, but
                                     // fall back to toybox if the filesystem refuses.
@@ -71,7 +87,7 @@ object TarExtractor {
                                 }
 
                                 entry.isLink -> {
-                                    Files.createDirectories(target.parent)
+                                    target.parent?.let { ensureDir(it) }
                                     val linkTarget = root
                                         .resolve(strip(entry.linkName, stripComponents))
                                         .normalize()
@@ -90,8 +106,8 @@ object TarExtractor {
                                 }
 
                                 else -> {
-                                    Files.createDirectories(target.parent)
-                                    Files.copy(tar, target, StandardCopyOption.REPLACE_EXISTING)
+                                    target.parent?.let { ensureDir(it) }
+                                    copyEntry(tar, target)
                                     applyMode(target, entry.mode)
                                     if (entry.modTime.time > 0) {
                                         runCatching {
@@ -112,6 +128,22 @@ object TarExtractor {
         }
     }
 
+    private fun copyEntry(input: InputStream, target: Path) {
+        Files.newOutputStream(
+            target,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            StandardOpenOption.WRITE
+        ).use { output ->
+            val buffer = ByteArray(COPY_BUFFER_BYTES)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                output.write(buffer, 0, read)
+            }
+        }
+    }
+
     private fun strip(name: String, count: Int): String {
         var value = name.replace('\\', '/').trimStart('/')
         repeat(count) {
@@ -124,6 +156,7 @@ object TarExtractor {
 
     private fun applyMode(path: Path, mode: Int) {
         if (mode <= 0) return
+        if ((mode and 0x1FF) == MODE_DEFAULT_FILE) return
         val permissions = mutableSetOf<PosixFilePermission>()
         if (mode and 0b100_000_000 != 0) permissions += PosixFilePermission.OWNER_READ
         if (mode and 0b010_000_000 != 0) permissions += PosixFilePermission.OWNER_WRITE

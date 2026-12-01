@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -20,7 +21,9 @@ import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -81,6 +84,7 @@ class MainActivity : Activity() {
     private var awaitingStorage = false
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingPermissionRequest: PermissionRequest? = null
 
     @Volatile
     private var runtimeStarted = false
@@ -108,7 +112,7 @@ class MainActivity : Activity() {
                 FloatingMenu.Action(getString(R.string.fab_mounts)) { showMounts() },
                 FloatingMenu.Action(getString(R.string.fab_permissions)) { showPermissions() },
                 FloatingMenu.Action(getString(R.string.fab_logs)) { showLogs() },
-                FloatingMenu.Action(getString(R.string.fab_reload)) { webView.reload() },
+                FloatingMenu.Action(getString(R.string.fab_reload)) { reloadUi() },
                 FloatingMenu.Action(getString(R.string.fab_restart)) { RuntimeService.restart(this) },
                 FloatingMenu.Action(getString(R.string.fab_exit)) { confirmExit() }
             )
@@ -199,6 +203,20 @@ class MainActivity : Activity() {
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
+        if (requestCode == REQUEST_MIC) {
+            val request = pendingPermissionRequest
+            pendingPermissionRequest = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            if (request != null) {
+                if (granted) {
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                } else {
+                    request.deny()
+                }
+            }
+            return
+        }
         if (requestCode != REQUEST_STORAGE) {
             super.onRequestPermissionsResult(requestCode, permissions, grantResults)
             return
@@ -258,6 +276,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
+        pendingPermissionRequest?.deny()
+        pendingPermissionRequest = null
         RuntimeState.removeListener(stateListener)
         super.onDestroy()
     }
@@ -449,6 +469,15 @@ class MainActivity : Activity() {
             power?.isIgnoringBatteryOptimizations(packageName) == true
         ) { requestBatteryExemption() }
 
+        permissionRow(
+            content,
+            getString(R.string.permission_mic),
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
+        }
+
         if (Build.VERSION.SDK_INT >= 33) {
             permissionRow(
                 content,
@@ -569,6 +598,7 @@ class MainActivity : Activity() {
     private fun connect(baseUrl: String) {
         val url = baseUrl.trimEnd('/')
         currentUrl = url
+        syncRuntimeCache()
         val password = prefs.password
 
         if (!pageShown) {
@@ -630,6 +660,52 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * A plain WebView reload drops to the login page because the session cookie
+     * is not re-issued. Re-run the loopback login instead.
+     */
+    private fun reloadUi() {
+        val url = currentUrl
+        if (url == null) {
+            webView.reload()
+            return
+        }
+        connect(url)
+    }
+
+    /** Drop the WebView cache once per runtime asset so an upgrade shows the new UI. */
+    private fun syncRuntimeCache() {
+        val version = runCatching { RuntimeInstaller(this).assetVersion() }.getOrDefault("")
+        if (version.isBlank() || version == prefs.assetVersion) return
+        prefs.assetVersion = version
+        runCatching { webView.clearCache(true) }
+    }
+
+    private fun enqueueDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        val started = runCatching {
+            val request = DownloadManager.Request(Uri.parse(url))
+            if (!mimeType.isNullOrBlank()) request.setMimeType(mimeType)
+            if (!userAgent.isNullOrBlank()) request.addRequestHeader("User-Agent", userAgent)
+            CookieManager.getInstance().getCookie(url)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { request.addRequestHeader("Cookie", it) }
+            val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            request.setTitle(name)
+            request.setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+            )
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            getSystemService(DownloadManager::class.java).enqueue(request)
+            true
+        }.getOrDefault(false)
+        toast(if (started) R.string.download_started else R.string.download_failed)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
@@ -652,6 +728,13 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
 
+        // Downloads triggered by the web UI otherwise do nothing in a WebView.
+        // DownloadManager gets the loopback session cookie so authenticated
+        // file routes keep working.
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            enqueueDownload(url, userAgent, contentDisposition, mimeType)
+        }
+
         // The page is dark; matching the native background removes the white
         // flash between surface creation and the first frame.
         webView.setBackgroundColor(Color.BLACK)
@@ -663,7 +746,16 @@ class MainActivity : Activity() {
             ): Boolean {
                 val uri = request.url
                 val host = uri.host ?: return false
-                if (host == "127.0.0.1" || host == "localhost") return false
+                // Only the currently configured runtime port is ours. Any other
+                // loopback service on the phone belongs to someone else.
+                val current = currentUrl?.let { Uri.parse(it) }
+                val allowedPort = current?.let { if (it.port != -1) it.port else 80 }
+                val targetPort = if (uri.port != -1) uri.port else 80
+                if ((host == "127.0.0.1" || host == "localhost") &&
+                    allowedPort != null && targetPort == allowedPort
+                ) {
+                    return false
+                }
                 runCatching {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
                 }
@@ -699,7 +791,10 @@ class MainActivity : Activity() {
                 view: WebView,
                 detail: RenderProcessGoneDetail
             ): Boolean {
-                rebuildWebView()
+                if (view !== webView) return true
+                // Tearing the view down inside this callback crashes on some
+                // ROMs; let the current frame finish first.
+                root.post { rebuildWebView() }
                 return true // we handled it; do not let the app crash
             }
 
@@ -723,6 +818,30 @@ class MainActivity : Activity() {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 progress.progress = newProgress
+            }
+
+            /**
+             * The runtime UI can use the microphone for local dictation. Grant
+             * it only when the page asks for audio, and only after the Android
+             * runtime permission was granted.
+             */
+            override fun onPermissionRequest(request: PermissionRequest) {
+                if (!request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                    request.deny()
+                    return
+                }
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                } else {
+                    pendingPermissionRequest?.deny()
+                    pendingPermissionRequest = request
+                    requestPermissions(
+                        arrayOf(Manifest.permission.RECORD_AUDIO),
+                        REQUEST_MIC
+                    )
+                }
             }
 
             override fun onShowFileChooser(
@@ -772,7 +891,8 @@ class MainActivity : Activity() {
             "var b=document.body;" +
             "var splash=!!s&&getComputedStyle(s).display!=='none'&&s.getBoundingClientRect().height>0;" +
             "var media=document.querySelectorAll('img,video,canvas,iframe,embed,object').length;" +
-            "return JSON.stringify({root:r?r.childElementCount:-1,splash:splash?1:0," +
+            "return JSON.stringify({root:r?r.childElementCount:-1," +
+            "bodyChildren:b?b.childElementCount:-1,splash:splash?1:0," +
             "text:(b&&b.innerText?b.innerText.trim().length:0),media:media});})()"
 
         view.evaluateJavascript(script) { raw ->
@@ -780,12 +900,15 @@ class MainActivity : Activity() {
                 ?: return@evaluateJavascript
             val obj = runCatching { JSONObject(inner) }.getOrNull() ?: return@evaluateJavascript
             val root = obj.optInt("root", -1)
+            val bodyChildren = obj.optInt("bodyChildren", -1)
             val splash = obj.optInt("splash", 0) == 1
             val text = obj.optInt("text", 0)
             val media = obj.optInt("media", 0)
-            val blank = media == 0 && text < 200 &&
-                (root < 0 || (root == 0 && !splash))
-            Log.i(TAG, "probe $url root=$root splash=$splash text=$text media=$media blank=$blank")
+            // Do not hinge on a specific DOM id: OpenChamber may rename #root.
+            val emptyBody = bodyChildren == 0
+            val blank = media == 0 && text < 200 && !splash &&
+                (root == 0 || (root < 0 && emptyBody))
+            Log.i(TAG, "probe $url root=$root body=$bodyChildren splash=$splash text=$text media=$media blank=$blank")
             if (!blank) return@evaluateJavascript
 
             val now = System.currentTimeMillis()
@@ -795,8 +918,9 @@ class MainActivity : Activity() {
                 Log.w(TAG, "blank document at $url — stepping back")
                 view.goBack()
             } else {
-                Log.w(TAG, "blank shell at $url — reloading once")
-                view.reload()
+                Log.w(TAG, "blank shell at $url — reconnecting")
+                val base = currentUrl
+                if (base != null) connect(base) else view.reload()
             }
         }
     }
@@ -865,6 +989,7 @@ class MainActivity : Activity() {
         private const val REQUEST_STORAGE = 1002
         private const val REQUEST_MOUNT_TREE = 1003
         private const val REQUEST_NOTIFICATIONS = 1004
+        private const val REQUEST_MIC = 1005
         private const val LOG_TAIL_CHARS = 40_000
         private const val MAX_LOAD_RETRIES = 5
         private const val MAX_LOGIN_RETRIES = 3

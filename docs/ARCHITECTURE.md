@@ -214,8 +214,9 @@ Android 只允许同签名的 APK 覆盖安装。签名不同会直接失败，�
 而卸载会删除 `files/`，**数据就真的丢了**。因此：
 
 * `scripts/build-apk.sh` 使用仓库级的 `signing/debug.keystore`（不在 `build/` 里，
-  `rm -rf build` 不会换密钥），首次构建会从旧的 `build/apk/debug.keystore` 自动接管；
-* `signing/` 已加入 `.gitignore`，不要在构建机之间换密钥，也不要在发布时换。
+  `rm -rf build` 不会换密钥）；密钥缺失时脚本直接失败，只有显式 `ALLOW_NEW_KEY=1`
+  才会生成新密钥；
+* `signing/` 已加入 `.gitignore`，请离线加密备份；不要在构建机之间换密钥，也不要在发布时换。
 
 ## 6. 启动顺序
 

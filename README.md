@@ -81,7 +81,8 @@
 
 ## 构建
 
-一键（已在本仓库构建机跑通，产物 `build/opencode-mobile-debug.apk`）：
+一键（已在本仓库构建机跑通，产物 `build/opencode-mobile-release.apk`；加 `--debug`
+可生成用于排障的 debug 包）：
 
 ```bash
 ./scripts/build-all.sh          # = fetch-proot + build-runtime + check-runtime + build-apk
@@ -99,7 +100,10 @@ sudo apt install aapt apksigner zipalign openjdk-17-jdk
 ```
 
 `scripts/build-apk.sh` 会自己下载 Kotlin 编译器、Android API 28 平台包、R8、`commons-compress`、
-`xz`，**不需要 Android SDK 或 Gradle**。
+`xz`（全部校验 SHA256），**不需要 Android SDK 或 Gradle**。
+
+版本号只有一个来源：仓库根目录的 `version.properties`（`versionCode` / `versionName`），
+Gradle、打包脚本与发布文档都读它。
 
 ### 1. 打包运行时（生成 `assets/runtime-arm64.tar.xz`）
 
@@ -117,9 +121,10 @@ sudo apt install aapt apksigner zipalign openjdk-17-jdk
    把 apt 的 `Dir::State`、`Dir::Cache` 指向 rootfs，`--download-only` 解析依赖，
    再用 `dpkg-deb --extract` 展开，最后 `ldconfig -r` 重建 `ld.so.cache`、
    合并出 `ca-certificates.crt`（这一步等价于包管理器 postinst 的关键副作用）；
-4. `npm install @opencode/cli@2.4.3 @openchamber/web@2.8.2`；
+4. `npm ci` 安装 `@opencode/cli@2.4.3` 与 `@openchamber/web@2.8.2`，依赖树由
+   `scripts/runtime/package-lock.json` 固定（不再随构建时间漂移）；
 5. 只保留 arm64 的 opencode 二进制（`opencode.exe` 改成指向它的软链）；
-6. 删掉文档、缓存、其它架构的二进制；
+6. 删掉文档、缓存、其它架构的二进制、TypeScript 类型声明，并 strip Node 的调试符号；
 7. 生成 `/usr/local/bin/oc-runtime` 入口；
 8. 以 `xz -T0 -3` 打成 `runtime-arm64.tar.xz`，并写入 `runtime-version.txt`（sha256）。
 
@@ -158,16 +163,23 @@ Android 只允许 App 执行 `nativeLibraryDir` 里的文件（`targetSdk ≥ 29
 ./scripts/build-apk.sh
 ```
 
-产物：`build/opencode-mobile-debug.apk`（约 234 MB，v2/v3 签名，debug keystore，
-`android:debuggable="true"`，因此可以用 `adb shell run-as` 读日志）。
+产物：`build/opencode-mobile-release.apk`（默认）或 `build/opencode-mobile-debug.apk`
+（`--debug`）。两者都用 `signing/debug.keystore` 签名，但只有 debug 包带
+`android:debuggable="true"`。发布包会先校验 `assets/runtime-arm64.tar.xz` 与
+`runtime-version.txt` 的 sha256 一致、`jniLibs` 齐全，并在签名后确认没有 debuggable 标记。
 
 脚本流程：`aapt` 编译资源并生成 `R.java` → `javac` 编译 R/BuildConfig → `kotlinc` 编译
 Kotlin → `d8`（R8 的 dexer）打包 Kotlin 标准库、`commons-compress`、`xz` → `aapt`
-把 233 MB 的 `assets/runtime-arm64.tar.xz` 原样（`-0 .xz`，不压缩）放进 APK →
+把 `assets/runtime-arm64.tar.xz` 原样（`-0 .xz`，不压缩）放进 APK →
 补 `classes.dex` 与 `lib/arm64-v8a/*.so` → `zipalign -p 4` → `apksigner`。
 
-> 也可以继续用 Android Studio / Gradle（工程本身是标准 AGP 工程），
-> 两者产出的 APK 行为一致。
+> 也提供标准 AGP 工程（`app/build.gradle.kts`），但仓库不附带 `gradlew`/wrapper；
+> 它同样读取 `version.properties`，并在 `signing/debug.keystore` 存在时使用同一签名。
+> 日常构建与发布以 `scripts/build-apk.sh` 为准。
+
+> **签名密钥必须备份。** `signing/debug.keystore` 不进 Git。丢失后所有已安装用户都无法
+> 覆盖升级，只能卸载重装（会删除运行时、工作区与 `files/home`）。密钥缺失时打包脚本
+> 会直接失败；确认是全新安装线后才加 `ALLOW_NEW_KEY=1` 生成新密钥。
 
 ## 首次启动
 
@@ -257,7 +269,7 @@ WebView 回到底时按返回键：
 | `files/workspace` | 项目目录（guest `/root/workspace`，**升级不丢**） |
 | `files/logs/runtime.log` | proot / OpenChamber 输出 |
 | `files/runtime/.ready` | 解压完成标记 |
-| `signing/debug.keystore` | 签名密钥（在仓库目录，不在 `build/`，请勿删除） |
+| `signing/debug.keystore` | 签名密钥（在仓库目录，不在 `build/`，请勿删除并离线备份） |
 
 **升级应用**（`adb install -r`）只替换 APK，`files/` 全部保留。
 覆盖安装要求签名一致，所以 `scripts/build-apk.sh` 把密钥固定放在 `signing/debug.keystore`；
@@ -270,8 +282,11 @@ WebView 回到底时按返回键：
 与参考应用不同，本项目默认关闭了所有对外入口：
 
 * Web UI 只绑定 `127.0.0.1`，不启用 LAN；
+* WebView 只允许访问当前运行时端口，其它 `127.0.0.1` 服务会被交给系统浏览器处理；
 * 密码为 32 字节随机 Base64URL，端口为随机高端口，均存在 App 私有 SharedPreferences；
 * `network_security_config` 只对 `127.0.0.1` / `localhost` 放行明文，**不信任用户 CA**；
+* 发布包 `android:debuggable="false"`，关闭 WebView 远程调试；只有 `--debug` 包可 `run-as`；
+* 麦克风权限只在网页真的请求 `getUserMedia` 时才申请，拒绝后网页降级为无听写；
 * 不实现 SSH、文件服务器、能力服务器等对外服务；
 * 无遥测、无 Crashlytics、无广告、无内购。
 
@@ -281,7 +296,7 @@ WebView 回到底时按返回键：
   `targetSdk ≥ 29` 会被 SELinux 禁止 `execve`，Termux 同样如此）。副作用是无法上架
   Google Play，安装时可能看到「为旧版 Android 构建」提示。
 * 仅 arm64-v8a；不支持 32 位设备与 x86 模拟器。
-* 运行时约 943 MB（解压后），APK 约 234 MB；首次解压需要约 1.2 GB 可用空间。
+* 运行时约 900 MiB（解压后），APK 约 245 MB；首次解压建议预留 1.5 GB 可用空间。
 * 没有做增量更新：换版本需要重新打包 `assets/runtime-arm64.tar.xz`。
 * 未在真机上验证 proot 启动链路（本仓库的构建机只能验证到 Node/OpenChamber 层），
   首次上机请按 `docs/ARCHITECTURE.md` 的自检清单逐项确认。

@@ -14,12 +14,17 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 import java.security.SecureRandom
+import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeUnit
 
 /**
  * Owns the guest runtime process (proot + Ubuntu + OpenChamber).
@@ -173,8 +178,15 @@ class RuntimeService : Service() {
             val current = worker
             if (current != null && current.isAlive) {
                 if (!force) return
+                // Cancel whatever it is doing (install or waiting for the
+                // server) and give proot a moment to die before starting the
+                // replacement; stacking two runtimes would fight over the port.
+                current.interrupt()
                 runCatching { current.join(5000) }
-                if (current.isAlive) return // never stack a second runtime
+                if (current.isAlive) {
+                    fail(getString(R.string.status_stop_timeout))
+                    return
+                }
             }
             stopping = false
             worker = Thread({ runRuntime() }, "runtime-supervisor").also { it.start() }
@@ -183,15 +195,21 @@ class RuntimeService : Service() {
 
     private fun runRuntime() {
         try {
+            acquireLocks()
             val installer = RuntimeInstaller(this)
             RuntimeState.update(RuntimeState.Phase.INSTALLING, getString(R.string.status_preparing))
-            installer.ensure { message ->
-                RuntimeState.update(RuntimeState.Phase.INSTALLING, message)
-                updateNotification(message)
-            }
+            installer.ensure(
+                onProgress = { message ->
+                    RuntimeState.update(RuntimeState.Phase.INSTALLING, message)
+                    updateNotification(message)
+                },
+                isCancelled = { stopping || Thread.currentThread().isInterrupted }
+            )
+            if (stopping) return
 
             // The resolver must follow the phone's current network.
             installer.refreshNetwork()
+            if (stopping) return
 
             var port = prefs.port
             val password = prefs.password
@@ -214,24 +232,38 @@ class RuntimeService : Service() {
             val builder = ProcessBuilder(launcher.command(port, password))
             builder.directory(filesDir)
             builder.redirectErrorStream(true)
-            builder.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
             builder.environment().apply {
                 clear()
                 putAll(launcher.environment(port, password))
             }
 
+            // Check once more right before start: the stop button may have been
+            // pressed while the runtime was installing.
+            if (stopping) return
             val started = builder.start()
             process = started
+            if (stopping) {
+                process = null
+                runCatching { started.destroyForcibly() }
+                return
+            }
+            startLogPump(started.inputStream, logFile)
 
             val deadline = System.currentTimeMillis() + STARTUP_TIMEOUT_MS
             var ready = false
             while (System.currentTimeMillis() < deadline) {
-                if (!started.isAlive) break
+                if (stopping || !started.isAlive) break
                 if (isServerUp(port)) {
                     ready = true
                     break
                 }
                 Thread.sleep(400)
+            }
+
+            if (stopping) {
+                process = null
+                runCatching { started.destroyForcibly() }
+                return
             }
 
             if (ready) {
@@ -247,8 +279,13 @@ class RuntimeService : Service() {
             if (!stopping) {
                 fail("运行时已退出（code=$exit），日志：${logFile.absolutePath}")
             }
+        } catch (e: CancellationException) {
+            // Normal stop while the runtime was still being installed.
+        } catch (e: InterruptedException) {
+            // Normal stop while waiting for the server.
+            Thread.currentThread().interrupt()
         } catch (t: Throwable) {
-            fail(t.message ?: t.javaClass.simpleName)
+            if (!stopping) fail(t.message ?: t.javaClass.simpleName)
         }
     }
 
@@ -261,16 +298,66 @@ class RuntimeService : Service() {
     private fun fail(message: String) {
         RuntimeState.update(RuntimeState.Phase.ERROR, message)
         updateNotification(getString(R.string.status_error))
+        // Nothing is running any more; keeping the CPU/Wi-Fi awake would only
+        // drain the battery until the user retries.
+        releaseLocks()
     }
 
     private fun stopRuntime() {
         stopping = true
+        val current = worker
+        if (current != null && current !== Thread.currentThread()) {
+            runCatching { current.interrupt() }
+        }
         val p = process ?: return
         process = null
         runCatching {
             p.destroy()
-            if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly()
+            if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
         }
+    }
+
+    /**
+     * Copies proot/OpenChamber output into the log file and rotates it when it
+     * grows too large. A direct `redirectOutput(appendTo)` would keep writing at
+     * the old offset after a truncate, producing a sparse file.
+     */
+    private fun startLogPump(source: InputStream, logFile: File) {
+        Thread({
+            try {
+                var written = 0L
+                var sink = openLog(logFile)
+                val buffer = ByteArray(LOG_BUFFER_BYTES)
+                while (true) {
+                    val n = source.read(buffer)
+                    if (n < 0) break
+                    sink.write(buffer, 0, n)
+                    sink.flush()
+                    written += n
+                    if (written >= MAX_LOG_BYTES) {
+                        sink.close()
+                        rotateLog(logFile)
+                        sink = openLog(logFile)
+                        written = 0L
+                    }
+                }
+                sink.close()
+            } catch (_: Throwable) {
+                // The process died or the service is stopping; nothing to copy.
+            } finally {
+                runCatching { source.close() }
+            }
+        }, "runtime-log").apply { isDaemon = true }.start()
+    }
+
+    private fun openLog(file: File): BufferedOutputStream =
+        BufferedOutputStream(FileOutputStream(file, false), LOG_BUFFER_BYTES)
+
+    private fun rotateLog(logFile: File) {
+        val dir = logFile.parentFile ?: return
+        val previous = File(dir, "runtime.log.1")
+        runCatching { previous.delete() }
+        runCatching { logFile.renameTo(previous) }
     }
 
     private fun isServerUp(port: Int): Boolean = runCatching {
@@ -365,7 +452,8 @@ class RuntimeService : Service() {
         private const val CHANNEL_ID = "runtime"
         private const val NOTIFICATION_ID = 1001
         private const val STARTUP_TIMEOUT_MS = 180_000L
-        private const val MAX_LOG_BYTES = 2L * 1024 * 1024
+        private const val MAX_LOG_BYTES = 4L * 1024 * 1024
+        private const val LOG_BUFFER_BYTES = 64 * 1024
         private const val DNS_REFRESH_INTERVAL_MS = 3_000L
 
         fun start(context: Context) {

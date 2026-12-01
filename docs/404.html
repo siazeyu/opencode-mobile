@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>页面不存在 — OpenCode Mobile</title>
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#050607">
+  <link rel="icon" href="/opencode-mobile/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/opencode-mobile/assets/style.css">
+</head>
+<body>
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="badges">
+            <span class="badge"><span class="badge-dot"></span>HTTP 404</span>
+          </div>
+          <h1>这里没有代码，<br><span class="accent">只有空目录。</span></h1>
+          <p class="lead">这个地址不存在，可能已经被移动或删除。回到首页继续了解 OpenCode Mobile。</p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="/opencode-mobile/">回到首页</a>
+            <a class="btn btn-secondary" href="https://github.com/siazeyu/opencode-mobile" target="_blank" rel="noopener noreferrer">查看源码</a>
+          </div>
+        </div>
+        <div class="hero-visual">
+          <div class="glow glow-green"></div>
+          <div class="phone" aria-hidden="true">
+            <div class="phone-notch"></div>
+            <div class="phone-screen">
+              <div class="term">
+                <div class="term-bar">
+                  <span class="term-dot red"></span>
+                  <span class="term-dot yellow"></span>
+                  <span class="term-dot green"></span>
+                  <span class="term-title">404 — opencode</span>
+                </div>
+                <div class="term-body">
+                  <p><span class="prompt">$</span> ls ./this-page</p>
+                  <p class="dim">ls: cannot access './this-page': No such file or directory</p>
+                  <p><span class="prompt">$</span> <span class="cursor">▍</span></p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-bottom">
+      <span>© <span data-year>2026</span> OpenCode Mobile · MIT License</span>
+    </div>
+  </footer>
+  <script>
+    document.querySelectorAll("[data-year]").forEach(function (el) {
+      el.textContent = String(new Date().getFullYear());
+    });
+  </script>
+</body>
+</html>

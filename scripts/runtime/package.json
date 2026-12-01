@@ -1,0 +1,8 @@
+{
+  "name": "opencode-mobile-runtime",
+  "private": true,
+  "dependencies": {
+    "@opencode/cli": "2.4.3",
+    "@openchamber/web": "2.8.2"
+  }
+}

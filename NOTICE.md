@@ -27,9 +27,9 @@ Ubuntu 根文件系统中的软件按各自的自由软件许可分发。其中 
 | `openssh-client` | 9.6 | BSD / 部分 GPL | https://www.openssh.com/ |
 
 这些二进制未经修改，直接取自 Ubuntu noble 归档。分发 APK 时请提供对应源码，或提供
-有效期不少于三年的书面要约（GPL-2.0 / GPL-3.0 第 3 条）；完整许可文本位于各软件包的
-`/usr/share/doc/*/copyright`，本仓库在打包时会删除该目录以减小体积，因此请从 Ubuntu
-归档获取。
+有效期不少于三年的书面要约（GPL-2.0 / GPL-3.0 第 3 条）。APK 内保留了各软件包的
+`/usr/share/doc/*/copyright`，以及 `/usr/share/common-licenses/` 下的 GPL/LGPL 等完整
+许可文本。
 
 ## 原生库（`jniLibs/arm64-v8a`）
 

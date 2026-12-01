@@ -8,6 +8,7 @@
     <string name="status_ready">已就绪</string>
     <string name="status_error">启动失败</string>
     <string name="status_login_failed">登录本地服务失败，请点重试</string>
+    <string name="status_stop_timeout">上一个运行时还在停止，请稍后再试</string>
     <string name="retry">重试</string>
     <string name="stop">停止</string>
     <string name="allow">允许</string>
@@ -58,7 +59,10 @@
     <string name="permission_storage">存储权限（读写 /sdcard）</string>
     <string name="permission_battery">后台运行（忽略电池优化）</string>
     <string name="permission_notifications">通知权限（运行时状态）</string>
+    <string name="permission_mic">麦克风（网页语音听写）</string>
     <string name="permission_granted">已授权</string>
     <string name="permission_grant">去授权</string>
-    <string name="permission_note">存储权限用于把手机共享存储挂载为 /sdcard；挑选单个目录可以在「磁盘映射」里添加，不需要额外权限。</string>
+    <string name="permission_note">存储权限用于把手机共享存储挂载为 /sdcard，也是目录映射能访问真实路径的前提；不授权时运行环境里没有 /sdcard。麦克风只在网页使用语音听写时才会申请。</string>
+    <string name="download_started">已开始下载</string>
+    <string name="download_failed">无法下载这个文件</string>
 </resources>

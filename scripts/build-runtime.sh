@@ -120,29 +120,28 @@ ln -sfn /etc/ssl/certs/ca-certificates.crt "$ROOTFS/etc/ssl/certs/cert.pem"
 log "install OpenCode $OPENCODE_VERSION + OpenChamber $OPENCHAMBER_VERSION"
 rm -rf "$NPM_DIR"
 mkdir -p "$NPM_DIR"
-cat > "$NPM_DIR/package.json" <<JSON
-{
-  "name": "opencode-mobile-runtime",
-  "private": true,
-  "dependencies": {
-    "@opencode/cli": "$OPENCODE_VERSION",
-    "@openchamber/web": "$OPENCHAMBER_VERSION"
-  }
-}
-JSON
+# The committed lockfile pins the whole transitive tree. Without it npm resolved
+# fresh versions on every build, so the APK contents drifted between releases.
+cp "$PROJECT_DIR/scripts/runtime/package.json" "$NPM_DIR/package.json"
+cp "$PROJECT_DIR/scripts/runtime/package-lock.json" "$NPM_DIR/package-lock.json"
+if ! grep -q "\"@opencode/cli\": \"$OPENCODE_VERSION\"" "$NPM_DIR/package.json" \
+   || ! grep -q "\"@openchamber/web\": \"$OPENCHAMBER_VERSION\"" "$NPM_DIR/package.json"; then
+  echo "scripts/runtime/package.json does not match OPENCODE_VERSION/OPENCHAMBER_VERSION" >&2
+  exit 1
+fi
 # npm silently turns a failed extraction of the huge platform tarballs into
 # "failed optional dependency" and then the @opencode/cli postinstall has
 # nothing to copy. Retry a few times, then verify instead of trusting npm.
 installed=0
 for attempt in 1 2 3; do
-  if ( cd "$NPM_DIR" && npm install --omit=dev --no-audit --no-fund --loglevel=error ); then
+  if ( cd "$NPM_DIR" && npm ci --omit=dev --no-audit --no-fund --loglevel=error ); then
     installed=1
     break
   fi
-  echo "npm install failed (attempt $attempt/3), retrying" >&2
+  echo "npm ci failed (attempt $attempt/3), retrying" >&2
   sleep 5
 done
-[ "$installed" = 1 ] || { echo "npm install failed after 3 attempts" >&2; exit 1; }
+[ "$installed" = 1 ] || { echo "npm ci failed after 3 attempts" >&2; exit 1; }
 
 CLI_ARM64="$NPM_DIR/node_modules/@opencode/cli-linux-arm64/bin/opencode"
 if [ ! -x "$CLI_ARM64" ]; then
@@ -167,6 +166,17 @@ find "$NPM_DIR/node_modules" -maxdepth 3 -type d \( -name darwin-arm64 -o -name 
 # npm installs the musl builds next to the glibc ones (the platform packages do
 # not declare libc), and the guest is Ubuntu/glibc: drop the duplicates.
 find "$NPM_DIR/node_modules" -maxdepth 3 -type d -name '*-musl*' -prune -exec rm -rf {} + 2>/dev/null || true
+
+# TypeScript declarations are build-time only. Keep ordinary .ts files: a few
+# packages point their "exports" at src/*.ts when the runtime executes them.
+find "$NPM_DIR/node_modules" -type f \
+  \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \) -delete 2>/dev/null || true
+# 7zip-bin ships one binary per platform; the guest only runs linux/arm64.
+find "$NPM_DIR/node_modules" -type d -name '7zip-bin' 2>/dev/null | while IFS= read -r dir; do
+  rm -rf "$dir/mac" "$dir/win" 2>/dev/null || true
+  find "$dir/linux" -mindepth 1 -maxdepth 1 ! -name 'arm64' \
+    -exec rm -rf {} + 2>/dev/null || true
+done
 
 rm -rf "$ROOTFS/opt/opencode"
 mkdir -p "$ROOTFS/opt/opencode"
@@ -272,7 +282,14 @@ opencode
 EOF
 
 log "strip docs and caches"
-rm -rf "$ROOTFS/usr/share/doc" "$ROOTFS/usr/share/man" "$ROOTFS/usr/share/info" || true
+# Keep each package's copyright file: GPL/LGPL require the notices to travel
+# with the binaries, and they are tiny compared to the archive.
+if [ -d "$ROOTFS/usr/share/doc" ]; then
+  find "$ROOTFS/usr/share/doc" -type f ! -name 'copyright' -delete 2>/dev/null || true
+  find "$ROOTFS/usr/share/doc" -type l -delete 2>/dev/null || true
+  find "$ROOTFS/usr/share/doc" -depth -type d -empty -delete 2>/dev/null || true
+fi
+rm -rf "$ROOTFS/usr/share/man" "$ROOTFS/usr/share/info" || true
 rm -rf "$ROOTFS/var/lib/apt/lists" "$ROOTFS/var/cache/apt" || true
 # dpkg keeps a file list per package that only apt/dpkg ever read.
 rm -f "$ROOTFS"/var/lib/dpkg/info/*.list "$ROOTFS"/var/lib/dpkg/info/*.md5sums || true
@@ -280,10 +297,20 @@ rm -f "$ROOTFS"/var/lib/dpkg/info/*.list "$ROOTFS"/var/lib/dpkg/info/*.md5sums |
 rm -rf "$ROOTFS/opt/node/include" "$ROOTFS/opt/node/share/doc" "$ROOTFS/opt/node/share/man" \
        "$ROOTFS/opt/node/share/systemtap" "$ROOTFS/opt/node/lib/node_modules/npm/docs" \
        "$ROOTFS/opt/node/lib/node_modules/npm/man" || true
-find "$ROOTFS/opt/opencode/node_modules" -name '*.md' -delete 2>/dev/null || true
+# Never drop LICENSE/COPYING/NOTICE just because they end in .md.
+find "$ROOTFS/opt/opencode/node_modules" -type f -name '*.md' \
+  ! -iname 'LICENSE*' ! -iname 'LICENCE*' ! -iname 'COPYING*' ! -iname 'NOTICE*' \
+  -delete 2>/dev/null || true
 find "$ROOTFS/opt/opencode/node_modules" -name '*.map' -delete 2>/dev/null || true
 find "$ROOTFS/opt/opencode/node_modules" -type d -name test -prune -exec rm -rf {} + 2>/dev/null || true
 find "$ROOTFS/opt/opencode/node_modules" -type d -name tests -prune -exec rm -rf {} + 2>/dev/null || true
+
+# Node's official build keeps symbols and debug sections that no guest uses;
+# they are ~19 MB of the uncompressed rootfs.
+if command -v strip >/dev/null 2>&1; then
+  log "strip Node debug symbols"
+  strip --strip-debug --strip-unneeded "$ROOTFS/opt/node/bin/node" 2>/dev/null || true
+fi
 
 log "size before compression"
 du -sh "$ROOTFS"

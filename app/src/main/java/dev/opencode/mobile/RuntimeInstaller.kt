@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.os.StatFs
 import java.io.File
 import java.io.FilterInputStream
+import java.util.concurrent.CancellationException
 
 /**
  * Installs the runtime that ships inside the APK. No network access is needed:
@@ -34,11 +35,16 @@ class RuntimeInstaller(private val context: Context) {
             File(rootfsDir, "opt/opencode/node_modules/@openchamber/web").isDirectory
     }
 
-    private fun assetVersion(): String = runCatching {
+    /** Value of assets/runtime-version.txt; the UI uses it to drop a stale WebView cache. */
+    fun assetVersion(): String = runCatching {
         context.assets.open(ASSET_VERSION).bufferedReader().use { it.readText().trim() }
     }.getOrDefault("")
 
-    fun ensure(onProgress: (String) -> Unit) {
+    /**
+     * @param isCancelled polled between entries so the Stop button can abort a
+     *   first install instead of letting proot start after the service stopped.
+     */
+    fun ensure(onProgress: (String) -> Unit, isCancelled: () -> Boolean = { false }) {
         workspaceDir.mkdirs()
         ensureHomeDirs()
 
@@ -54,13 +60,16 @@ class RuntimeInstaller(private val context: Context) {
         // The old rootfs is about to be deleted: rescue anything the user
         // created inside it into the persistent home first.
         migrateLegacyHome(onProgress)
+        if (isCancelled()) throw CancellationException("runtime install cancelled")
         // A partial extraction from a previous failed launch must not be reused.
         if (rootfsDir.exists()) rootfsDir.deleteRecursively()
         rootfsDir.mkdirs()
 
         val assetSize = runCatching { context.assets.openFd(ASSET_RUNTIME).use { it.length } }
-            .getOrDefault(160L * 1024 * 1024)
-        val needed = assetSize * 5L // the xz payload expands to ~943 MB
+            .getOrDefault(0L)
+        // The xz payload expands to roughly 4x its size; the extra margin covers
+        // the APK itself, logs and the persistent home next to the rootfs.
+        val needed = if (assetSize > 0) assetSize * SPACE_MULTIPLIER else DEFAULT_NEEDED_BYTES
         val free = StatFs(context.filesDir.absolutePath).availableBytes
         if (free < needed) {
             throw IllegalStateException(
@@ -71,6 +80,7 @@ class RuntimeInstaller(private val context: Context) {
         onProgress("正在解压内置运行时（首次启动，约需 1–3 分钟）…")
         var consumed = 0L
         var entries = 0
+        var lastPercent = -1
         context.assets.open(ASSET_RUNTIME).use { raw ->
             val counting = object : FilterInputStream(raw) {
                 override fun read(): Int = super.read().also { if (it >= 0) consumed++ }
@@ -79,14 +89,23 @@ class RuntimeInstaller(private val context: Context) {
             }
             TarExtractor.extractXz(counting, rootfsDir) {
                 entries++
-                if (entries % 500 == 0) {
+                if (isCancelled()) throw CancellationException("runtime install cancelled")
+                if (assetSize > 0) {
+                    val percent = (consumed * 100 / assetSize).toInt()
+                    if (percent != lastPercent) {
+                        lastPercent = percent
+                        onProgress("正在解压运行时… $percent%")
+                    }
+                } else if (entries % 500 == 0) {
                     onProgress("正在解压运行时… 已写入 $entries 个文件")
                 }
             }
         }
 
+        if (isCancelled()) throw CancellationException("runtime install cancelled")
         onProgress("正在写入基础配置…")
         prepareGuest()
+        if (isCancelled()) throw CancellationException("runtime install cancelled")
         readyMarker.writeText(assetVersion())
         onProgress("运行时解压完成（${consumed / 1024 / 1024} MB 压缩数据）")
     }
@@ -108,7 +127,9 @@ class RuntimeInstaller(private val context: Context) {
     /**
      * One-time move of an install that kept its data inside the rootfs. The
      * marker makes later starts cheap: without it every start would walk the
-     * whole (possibly large) session tree.
+     * whole (possibly large) session tree. It is only written when every file
+     * was copied, so a failed merge is retried on the next start instead of
+     * looking complete while files are missing.
      */
     private fun migrateLegacyHome(onProgress: (String) -> Unit) {
         val marker = File(homeDir, HOME_MARKER)
@@ -116,8 +137,12 @@ class RuntimeInstaller(private val context: Context) {
         if (File(rootfsDir, "root").isDirectory && homeDir.list()?.isNotEmpty() == true) {
             onProgress("正在把旧版数据迁移到持久目录…")
         }
-        preserveHome()
-        runCatching { marker.writeText(assetVersion()) }
+        val failures = preserveHome()
+        if (failures == 0) {
+            runCatching { marker.writeText(assetVersion()) }
+        } else {
+            onProgress("有 $failures 个文件未能迁移，下次启动会重试")
+        }
     }
 
     /**
@@ -145,31 +170,36 @@ class RuntimeInstaller(private val context: Context) {
      *
      * workspace/storage/disks are bind mount points handled by ProotLauncher;
      * .cache is rebuilt on demand and would only slow the upgrade down.
+     *
+     * @return the number of entries that could not be copied.
      */
-    private fun preserveHome() {
+    private fun preserveHome(): Int {
         val imageRoot = File(rootfsDir, "root")
-        if (!imageRoot.isDirectory) return
+        if (!imageRoot.isDirectory) return 0
         homeDir.mkdirs()
+        var failures = 0
         imageRoot.listFiles()?.forEach { source ->
             if (source.name in HOME_EXCLUDED) return@forEach
-            mergeInto(source, File(homeDir, source.name))
+            failures += mergeInto(source, File(homeDir, source.name))
         }
+        return failures
     }
 
-    private fun mergeInto(source: File, target: File) {
+    private fun mergeInto(source: File, target: File): Int {
         if (source.isDirectory) {
-            if (target.exists() && !target.isDirectory) return
-            target.mkdirs()
+            if (target.exists() && !target.isDirectory) return 1
+            if (!target.exists() && !target.mkdirs()) return 1
+            var failures = 0
             source.listFiles()?.forEach { child ->
-                mergeInto(child, File(target, child.name))
+                failures += mergeInto(child, File(target, child.name))
             }
-            return
+            return failures
         }
-        if (target.exists()) return
-        runCatching {
+        if (target.exists()) return 0
+        return runCatching {
             target.parentFile?.mkdirs()
             source.copyTo(target, overwrite = false)
-        }
+        }.fold({ 0 }, { 1 })
     }
 
     /**
@@ -219,5 +249,9 @@ class RuntimeInstaller(private val context: Context) {
         private const val ASSET_VERSION = "runtime-version.txt"
         private val HOME_EXCLUDED = setOf("workspace", "storage", "disks", ".cache")
         private const val HOME_MARKER = ".oc-home-migrated"
+
+        /** ~900 MiB of extracted files for a ~233 MiB archive, plus headroom. */
+        private const val SPACE_MULTIPLIER = 6L
+        private const val DEFAULT_NEEDED_BYTES = 1_500L * 1024 * 1024
     }
 }

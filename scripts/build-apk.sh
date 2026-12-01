@@ -7,13 +7,49 @@
 #   d8 (r8)  – dexer (pure Java)
 #   zipalign, apksigner, keytool
 #
-# Output: build/opencode-mobile-debug.apk
+# Usage:
+#   scripts/build-apk.sh            # release build (not debuggable) — for publishing
+#   scripts/build-apk.sh --debug    # support build (debuggable, run-as allowed)
+#
+# Output: build/opencode-mobile-release.apk  (or -debug.apk)
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+BUILD_TYPE="release"
+for arg in "$@"; do
+  case "$arg" in
+    --release) BUILD_TYPE="release" ;;
+    --debug)   BUILD_TYPE="debug" ;;
+    -h|--help)
+      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "unknown argument: $arg (use --release or --debug)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$BUILD_TYPE" = "debug" ]; then
+  DEBUGGABLE=true
+else
+  DEBUGGABLE=false
+fi
+
 BUILD="${BUILD_DIR:-$PROJECT_DIR/build/apk}"
 DL="$BUILD/dl"
-OUT="$PROJECT_DIR/build/opencode-mobile-debug.apk"
+OUT="$PROJECT_DIR/build/opencode-mobile-$BUILD_TYPE.apk"
+
+VERSION_PROPS="$PROJECT_DIR/version.properties"
+[ -f "$VERSION_PROPS" ] || { echo "missing $VERSION_PROPS" >&2; exit 1; }
+VERSION_NAME="$(sed -n 's/^versionName=//p' "$VERSION_PROPS" | head -1 | tr -d '[:space:]')"
+VERSION_CODE="$(sed -n 's/^versionCode=//p' "$VERSION_PROPS" | head -1 | tr -d '[:space:]')"
+[ -n "$VERSION_NAME" ] && [ -n "$VERSION_CODE" ] || {
+  echo "version.properties must define versionName and versionCode" >&2
+  exit 1
+}
 
 ANDROID_PLATFORM_ZIP="https://dl.google.com/android/repository/platform-28_r06.zip"
 KOTLIN_ZIP="https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip"
@@ -21,22 +57,70 @@ R8_JAR_URL="https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.13.25
 CC_JAR_URL="https://repo1.maven.org/maven2/org/apache/commons/commons-compress/1.25.0/commons-compress-1.25.0.jar"
 XZ_JAR_URL="https://repo1.maven.org/maven2/org/tukaani/xz/1.10/xz-1.10.jar"
 
+# Pinned digests: a download that changes under us must fail the build.
+ANDROID_PLATFORM_SHA="8452dbbf9668a428abb243c4f02a943b7aa83af3cca627629a15c4c09f28e7bd"
+KOTLIN_SHA="0352c0a45bd22f80f6b26e485cd04da8047baa5de54865281fb9f89a4a7bcf2a"
+R8_JAR_SHA="0d4f2f68c4fcbc9434eff122f41feb6fb1d98efd2faa530cec1abacab1cea03d"
+CC_JAR_SHA="d0ec8014ebbb0749f471803122b21796afddf2e98e194e4374622e5fbaf69f49"
+XZ_JAR_SHA="95c63c1a55b22dd6453890a419cc1a640f790bbf7d8ae82db1e30aefefb08888"
+
 log() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 
-for t in java javac aapt zipalign apksigner keytool zip unzip curl; do
+for t in java javac aapt zipalign apksigner keytool zip unzip curl sha256sum; do
   command -v "$t" >/dev/null || { echo "missing: $t (apt install aapt apksigner zipalign openjdk-17-jdk)" >&2; exit 1; }
 done
 
+# ---- preflight: never package an APK whose runtime or native libs are absent ----
+APP="$PROJECT_DIR/app/src/main"
+ASSETS="$APP/assets"
+RUNTIME="$ASSETS/runtime-arm64.tar.xz"
+VERSION_MARKER="$ASSETS/runtime-version.txt"
+
+[ -f "$RUNTIME" ] || {
+  echo "ERROR: $RUNTIME is missing." >&2
+  echo "Run scripts/build-runtime.sh first; aapt would silently package an empty assets/ directory." >&2
+  exit 1
+}
+[ -f "$VERSION_MARKER" ] || {
+  echo "ERROR: $VERSION_MARKER is missing (run scripts/build-runtime.sh)." >&2
+  exit 1
+}
+for lib in libproot.so libproot-loader.so libtalloc.so libandroid-shmem.so; do
+  [ -f "$APP/jniLibs/arm64-v8a/$lib" ] || {
+    echo "ERROR: missing $APP/jniLibs/arm64-v8a/$lib (run scripts/fetch-proot.sh)." >&2
+    exit 1
+  }
+done
+
+EXPECTED_RUNTIME_SHA="$(tr -d '[:space:]' < "$VERSION_MARKER")"
+ACTUAL_RUNTIME_SHA="$(sha256sum "$RUNTIME" | cut -d' ' -f1)"
+if [ "$EXPECTED_RUNTIME_SHA" != "$ACTUAL_RUNTIME_SHA" ]; then
+  echo "ERROR: runtime-version.txt does not match the runtime archive." >&2
+  echo "  marker:  $EXPECTED_RUNTIME_SHA" >&2
+  echo "  archive: $ACTUAL_RUNTIME_SHA" >&2
+  exit 1
+fi
+RUNTIME_MB=$(( $(stat -c %s "$RUNTIME") / 1024 / 1024 ))
+log "preflight ok: $BUILD_TYPE v$VERSION_NAME ($VERSION_CODE), runtime ${RUNTIME_MB} MiB"
+
 mkdir -p "$DL"
 
-fetch() { # url dest
-  [ -f "$2" ] || curl -fsSL --retry 3 --max-time 1200 -o "$2.part" "$1" && { [ -f "$2" ] || mv "$2.part" "$2"; }
+fetch() { # url sha dest
+  local url="$1" sha="$2" dest="$3"
+  if [ -f "$dest" ] && echo "$sha  $dest" | sha256sum -c --status -; then
+    return
+  fi
+  log "download $(basename "$dest")"
+  rm -f "$dest.part"
+  curl -fsSL --retry 3 --max-time 1200 -o "$dest.part" "$url"
+  echo "$sha  $dest.part" | sha256sum -c -
+  mv "$dest.part" "$dest"
 }
 
-fetch "$ANDROID_PLATFORM_ZIP" "$DL/platform-28.zip"
-fetch "$R8_JAR_URL" "$DL/r8.jar"
-fetch "$CC_JAR_URL" "$DL/commons-compress.jar"
-fetch "$XZ_JAR_URL" "$DL/xz.jar"
+fetch "$ANDROID_PLATFORM_ZIP" "$ANDROID_PLATFORM_SHA" "$DL/platform-28.zip"
+fetch "$R8_JAR_URL" "$R8_JAR_SHA" "$DL/r8.jar"
+fetch "$CC_JAR_URL" "$CC_JAR_SHA" "$DL/commons-compress.jar"
+fetch "$XZ_JAR_URL" "$XZ_JAR_SHA" "$DL/xz.jar"
 
 if [ ! -d "$DL/android-9" ]; then
   unzip -qo "$DL/platform-28.zip" -d "$DL"
@@ -48,13 +132,12 @@ if [ ! -x "$KOTLINC" ]; then
   if command -v kotlinc >/dev/null; then
     KOTLINC="$(command -v kotlinc)"
   else
-    fetch "$KOTLIN_ZIP" "$DL/kotlin.zip"
+    fetch "$KOTLIN_ZIP" "$KOTLIN_SHA" "$DL/kotlin.zip"
     unzip -qo "$DL/kotlin.zip" -d "$DL"
     KOTLINC="$DL/kotlinc/bin/kotlinc"
   fi
 fi
 
-APP="$PROJECT_DIR/app/src/main"
 rm -rf "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg"
 mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg" "$BUILD/manifest"
 
@@ -78,15 +161,15 @@ aapt package -f -m \
   --min-sdk-version 26 \
   --target-sdk-version 28
 
-cat > "$BUILD/gen/dev/opencode/mobile/BuildConfig.java" <<'JAVA'
+cat > "$BUILD/gen/dev/opencode/mobile/BuildConfig.java" <<JAVA
 package dev.opencode.mobile;
 
 public final class BuildConfig {
-    public static final boolean DEBUG = true;
+    public static final boolean DEBUG = $DEBUGGABLE;
     public static final String APPLICATION_ID = "dev.opencode.mobile";
-    public static final String BUILD_TYPE = "debug";
-    public static final String VERSION_NAME = "0.1.0";
-    public static final int VERSION_CODE = 1;
+    public static final String BUILD_TYPE = "$BUILD_TYPE";
+    public static final String VERSION_NAME = "$VERSION_NAME";
+    public static final int VERSION_CODE = $VERSION_CODE;
 }
 JAVA
 
@@ -103,8 +186,24 @@ log "kotlinc: app sources"
   -d "$BUILD/classes" \
   "$APP"/java/dev/opencode/mobile/*.kt
 
-STDLIB="$(dirname "$KOTLINC")/../lib/kotlin-stdlib.jar"
-[ -f "$STDLIB" ] || STDLIB="$DL/kotlinc/lib/kotlin-stdlib.jar"
+STDLIB=""
+for candidate in \
+  "$(dirname "$KOTLINC")/../lib/kotlin-stdlib.jar" \
+  "$DL/kotlinc/lib/kotlin-stdlib.jar" \
+  /usr/share/kotlin/lib/kotlin-stdlib.jar \
+  /usr/lib/kotlin/kotlin-stdlib.jar; do
+  if [ -f "$candidate" ]; then
+    STDLIB="$candidate"
+    break
+  fi
+done
+# A system kotlinc can be installed without its runtime jar. The compiler zip is
+# pinned anyway, so fall back to it instead of failing late in d8.
+if [ -z "$STDLIB" ]; then
+  fetch "$KOTLIN_ZIP" "$KOTLIN_SHA" "$DL/kotlin.zip"
+  [ -d "$DL/kotlinc" ] || unzip -qo "$DL/kotlin.zip" -d "$DL"
+  STDLIB="$DL/kotlinc/lib/kotlin-stdlib.jar"
+fi
 [ -f "$STDLIB" ] || { echo "kotlin-stdlib.jar not found" >&2; exit 1; }
 
 log "d8: dex"
@@ -113,6 +212,9 @@ java -Xmx2g -cp "$DL/r8.jar" com.android.tools.r8.D8 \
   --release --min-api 26 --lib "$ANDROID_JAR" \
   --output "$BUILD/dex" \
   "$BUILD/classes.jar" "$STDLIB" "$DL/commons-compress.jar" "$DL/xz.jar"
+
+AAPT_DEBUG=()
+[ "$DEBUGGABLE" = "false" ] || AAPT_DEBUG=(--debug-mode)
 
 log "aapt: package resources + assets"
 aapt package -f \
@@ -123,9 +225,9 @@ aapt package -f \
   -F "$BUILD/pkg/app-unsigned.apk" \
   --min-sdk-version 26 \
   --target-sdk-version 28 \
-  --version-code 1 \
-  --version-name 0.1.0 \
-  --debug-mode \
+  --version-code "$VERSION_CODE" \
+  --version-name "$VERSION_NAME" \
+  "${AAPT_DEBUG[@]}" \
   -0 .xz
 
 log "add dex + native libs"
@@ -150,7 +252,20 @@ if [ ! -f "$KEYSTORE" ] && [ -f "$BUILD/debug.keystore" ]; then
   cp -p "$BUILD/debug.keystore" "$KEYSTORE"
 fi
 if [ ! -f "$KEYSTORE" ]; then
-  log "generate debug keystore"
+  if [ "${ALLOW_NEW_KEY:-0}" != "1" ]; then
+    cat >&2 <<MSG
+ERROR: signing key not found: $KEYSTORE
+
+The same key must sign every published APK, otherwise Android refuses the
+update and the only way forward is uninstall + reinstall (which deletes the
+runtime, workspace and guest home). Restore your backup of the key, or, only
+for a brand-new install line, re-run with:
+
+  ALLOW_NEW_KEY=1 scripts/build-apk.sh
+MSG
+    exit 1
+  fi
+  log "generate a new signing key (ALLOW_NEW_KEY=1)"
   keytool -genkeypair -v -keystore "$KEYSTORE" -storepass android -keypass android \
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
@@ -179,6 +294,10 @@ for pkg in 'Lkotlin/' 'Lorg/apache/commons/compress/' 'Lorg/tukaani/xz/'; do
     exit 1
   fi
 done
+if [ "$DEBUGGABLE" = "false" ] && aapt dump badging "$OUT" | grep -q 'application-debuggable'; then
+  echo "ERROR: release APK carries android:debuggable=\"true\"" >&2
+  exit 1
+fi
 apksigner verify --min-sdk-version 26 --verbose "$OUT" | head -8
 aapt dump badging "$OUT" | head -6
 

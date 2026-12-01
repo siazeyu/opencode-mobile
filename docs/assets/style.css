@@ -1,10 +1,12 @@
 :root {
+  color-scheme: dark;
   --bg: #050607;
   --bg-soft: #080b09;
   --panel: #0b0f0d;
   --text: #eef2ef;
   --muted: #9aa5a0;
-  --muted-2: #6b756f;
+  /* #6b756f only reached 4.25:1 on the dark background (WCAG AA needs 4.5). */
+  --muted-2: #8a948e;
   --line: rgba(255, 255, 255, 0.08);
   --line-strong: rgba(255, 255, 255, 0.14);
   --green: #4ade80;
