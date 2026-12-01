@@ -30,7 +30,11 @@ class RuntimeInstaller(private val context: Context) {
 
     fun isReady(): Boolean {
         if (!readyMarker.isFile) return false
-        if (readyMarker.readText().trim() != assetVersion()) return false
+        val version = assetVersion()
+        // A missing/empty marker means the APK is incomplete; never treat that
+        // as a usable runtime.
+        if (version.isBlank()) return false
+        if (readyMarker.readText().trim() != version) return false
         return File(rootfsDir, "usr/local/bin/oc-runtime").isFile &&
             File(rootfsDir, "opt/opencode/node_modules/@openchamber/web").isDirectory
     }
@@ -45,6 +49,12 @@ class RuntimeInstaller(private val context: Context) {
      *   first install instead of letting proot start after the service stopped.
      */
     fun ensure(onProgress: (String) -> Unit, isCancelled: () -> Boolean = { false }) {
+        val version = assetVersion()
+        if (version.isBlank()) {
+            throw IllegalStateException(
+                "内置运行时版本标记缺失（APK 不完整），请重新安装应用。"
+            )
+        }
         workspaceDir.mkdirs()
         ensureHomeDirs()
 
@@ -62,7 +72,15 @@ class RuntimeInstaller(private val context: Context) {
         migrateLegacyHome(onProgress)
         if (isCancelled()) throw CancellationException("runtime install cancelled")
         // A partial extraction from a previous failed launch must not be reused.
-        if (rootfsDir.exists()) rootfsDir.deleteRecursively()
+        if (rootfsDir.exists()) {
+            // Some FUSE-backed filesystems report "directory not empty" on the
+            // first pass; a second recursive delete usually wins.
+            var deleted = rootfsDir.deleteRecursively()
+            if (!deleted) deleted = rootfsDir.deleteRecursively()
+            if (!deleted || rootfsDir.exists()) {
+                throw IllegalStateException("无法清理旧的运行时目录：${rootfsDir.absolutePath}")
+            }
+        }
         rootfsDir.mkdirs()
 
         val assetSize = runCatching { context.assets.openFd(ASSET_RUNTIME).use { it.length } }
@@ -106,7 +124,7 @@ class RuntimeInstaller(private val context: Context) {
         onProgress("正在写入基础配置…")
         prepareGuest()
         if (isCancelled()) throw CancellationException("runtime install cancelled")
-        readyMarker.writeText(assetVersion())
+        readyMarker.writeText(version)
         onProgress("运行时解压完成（${consumed / 1024 / 1024} MB 压缩数据）")
     }
 

@@ -10,6 +10,10 @@
 - 默认构建改为不可调试的 release 包（`android:debuggable="false"`），发布包不再暴露
   `run-as` 与 `chrome://inspect`；排障请显式使用 `scripts/build-apk.sh --debug`。
 - WebView 只允许导航到当前运行时端口，其它 `127.0.0.1` 服务交给系统浏览器。
+- WebView 拦截 `intent://`、`market://`、`file://` 等非 `http(s)`/`mailto` scheme，
+  网页内容不能触发任意 Intent；下载也只接受 `http(s)`。
+- 解压器拒绝解析后落在 rootfs 之外的软链接，并通过真实路径校验硬链接与写入父目录，
+  防止“先放软链接、再借它写到根目录外”。
 - 打包脚本在签名密钥缺失时默认失败，必须显式 `ALLOW_NEW_KEY=1` 才生成新密钥。
 
 ### 修复
@@ -20,6 +24,9 @@
 - `migrateLegacyHome` 只在所有文件复制成功时写迁移标记，失败会在下次启动重试。
 - 渲染进程崩溃后延迟重建 WebView，避免部分 ROM 在回调里销毁 View 崩溃。
 - 空白页探测不再依赖固定的 `#root` DOM id。
+- 旧 rootfs 无法删除时现在会让安装失败并给出原因，而不是在残留文件上继续解压。
+- 内置运行时版本标记缺失时直接报错，不再把空版本当成“已就绪”。
+- 官网最新 release 有多个 APK 时优先选择非 `debug` 的正式包。
 
 ### 新增
 
@@ -38,10 +45,18 @@
   悬空 `.l2s.*` 链接；若 npm 仍弄丢 opencode 平台二进制，会从固定 SHA256 的
   tarball 恢复。`check-runtime.sh` 现在会实际执行 `opencode --version`。
 - CI 静态检查、`SECURITY.md`、404 页面；官网版本与 APK 体积自动跟随最新 release。
+- CI 增加 APK 编译打包任务（占位运行时 + 一次性密钥），Kotlin/aapt/d8/签名回归不再
+  只能靠手工构建发现；另有每周/手动的 arm64 运行时构建任务。
+- 运行时构建改用 `snapshot.ubuntu.com` 日期快照，归档元数据归一化并固定
+  `xz -T1`，同一工具链上重复构建得到相同 sha256。
+- `scripts/release.sh` 统一发布流程：只上传正式 APK 与 `SHA256SUMS`。
+- 运行时裁剪增加 Python 回归测试与 npm `__tests__`；`check-runtime.sh` 会先确认
+  `readelf` 存在，并检查 `node_modules/**/*.node` 的动态依赖。
 
 ### 变更
 
 - APK 产物统一为 `build/opencode-mobile-release.apk` / `build/opencode-mobile-debug.apk`。
+- 移除没有 `gradlew` 的孤立 wrapper 配置；命令行构建以 `scripts/build-apk.sh` 为准。
 - 官网与 README 的体积、空间与单位统一（245 MB APK / 943 MB 解压后 / 预留 1.5 GB）。
 - 官网次要文字颜色提升到 WCAG AA 对比度，并声明 `color-scheme: dark`。
 

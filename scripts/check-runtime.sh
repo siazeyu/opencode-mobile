@@ -32,6 +32,10 @@ for l in opt/opencode/node_modules/@opencode/cli/bin/opencode.exe \
 done
 
 echo "== ELF dependencies"
+command -v readelf >/dev/null 2>&1 || {
+  echo "  missing: readelf (apt install binutils)" >&2
+  exit 1
+}
 missing=0
 checked=0
 while IFS= read -r -d '' bin; do
@@ -46,9 +50,14 @@ while IFS= read -r -d '' bin; do
       missing=$((missing + 1))
     fi
   done < <(readelf -d "$bin" 2>/dev/null | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
-done < <(find "$ROOTFS/usr/bin" "$ROOTFS/usr/sbin" "$ROOTFS/usr/lib" \
-              "$ROOTFS/opt/node/bin" "$ROOTFS/opt/opencode/node_modules/@opencode/cli-linux-arm64/bin" \
-              -type f -print0 2>/dev/null)
+done < <(
+  find "$ROOTFS/usr/bin" "$ROOTFS/usr/sbin" "$ROOTFS/usr/lib" \
+       "$ROOTFS/opt/node/bin" "$ROOTFS/opt/opencode/node_modules/@opencode/cli-linux-arm64/bin" \
+       -type f -print0 2>/dev/null
+  # Native npm addons load shared libraries too; the bins/ directory scan
+  # above never sees .node files under node_modules.
+  find "$ROOTFS/opt/opencode/node_modules" -type f -name '*.node' -print0 2>/dev/null
+)
 
 note "ELF files checked" "$checked"
 if [ "$missing" -ne 0 ]; then echo "  $missing unresolved libraries"; fail=1; fi
@@ -58,6 +67,19 @@ if find "$ROOTFS/opt/opencode/node_modules" -name '*.d.ts' -print -quit 2>/dev/n
   note "node_modules/*.d.ts" PRESENT; fail=1
 else
   note "node_modules/*.d.ts" ABSENT
+fi
+if find "$ROOTFS/opt/opencode/node_modules" -type d \
+    \( -name test -o -name tests -o -name __tests__ \) \
+    -print -quit 2>/dev/null | grep -q .; then
+  note "node_modules test dirs" PRESENT; fail=1
+else
+  note "node_modules test dirs" ABSENT
+fi
+if find "$ROOTFS/usr/lib" -maxdepth 3 -type d -path '*/python3.*/test' \
+    -print -quit 2>/dev/null | grep -q .; then
+  note "python test suite" PRESENT; fail=1
+else
+  note "python test suite" ABSENT
 fi
 if find "$ROOTFS/opt/opencode/node_modules" -type f \
     \( -path '*/7zip-bin/mac/*' -o -path '*/7zip-bin/win/*' -o \

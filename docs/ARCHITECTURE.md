@@ -72,7 +72,7 @@ libproot.so --link2symlink --kill-on-exit -0 \
 
 ## 4. 运行时内容
 
-`scripts/build-runtime.sh` 产出的 `runtime-arm64.tar.xz`（约 223 MB，解压约 856 MB）：
+`scripts/build-runtime.sh` 产出的 `runtime-arm64.tar.xz`（约 220 MB，解压约 856 MB）：
 
 ```
 /opt/node/                        Node.js v24.23.0（含 npm，去掉 include/docs）
@@ -89,7 +89,8 @@ libproot.so --link2symlink --kill-on-exit -0 \
 ```
 
 裁剪策略：只保留 `linux-arm64`（glibc）一份 CLI；删除 musl / windows / darwin 变体、
-`@types`、`.map`、测试目录、文档、apt 缓存、`dpkg` 文件清单。
+`@types`、`.map`、npm 包的 `test`/`tests`/`__tests__`、Python 自带的回归测试、
+文档、apt 缓存、`dpkg` 文件清单；保留许可证与 copyright。
 
 ### 4.1 没有 chroot 时如何装包
 
@@ -97,10 +98,16 @@ libproot.so --link2symlink --kill-on-exit -0 \
 `build-runtime.sh` 不调用 chroot，而是：
 
 1. `apt-get -o Dir::State::status=<rootfs>/var/lib/dpkg/status -o Dir::Cache=... update`，
+   软件源固定到 `snapshot.ubuntu.com` 的日期快照（`UBUNTU_SNAPSHOT`），避免在线
+   archive 让同一份代码装出不同版本的包，
 2. `apt-get install --download-only`：依赖解析基于 **guest 的** dpkg status，
 3. `dpkg-deb --extract` 把每个 `.deb` 展开进 rootfs，
 4. `ldconfig -r <rootfs>` 重建 `ld.so.cache`，
 5. 手动重建 `ca-certificates.crt`（即 `update-ca-certificates` 的唯一实质产出）。
+
+打包时 `tar` 用 `--sort=name --mtime=@0 --owner=0 --group=0` 固定元数据，`xz` 固定
+`-T1`，所以同一套 Ubuntu 24.04 arm64 工具链上的重复构建应得到相同的 sha256；
+宿主 `xz`/`ldconfig` 版本不同仍可能改变字节。
 
 `scripts/check-runtime.sh` 会遍历 rootfs 里 900+ 个 ELF，确认每个 `DT_NEEDED`
 都能在 rootfs 内找到，并跑 `node/git/rg` 冒烟测试。
@@ -134,6 +141,8 @@ zipalign -p 4 / apksigner
   出现就构建失败。升级前务必用 `MainKt` 式的宿主测试跑一遍。
 * `aapt` 仍要求 `AndroidManifest.xml` 里有 `package=`，而 AGP 8 不允许源码里写。
   `build-apk.sh` 只在临时副本里注入 `<manifest package="dev.opencode.mobile">`。
+* 运行时归档是确定性打包的，但 APK 本身仍会受 zip 条目时间戳与签名影响，**不保证
+  逐字节可复现**；发布时以构建产物和 `SHA256SUMS` 为准即可。
 
 ## 5. 存储与后台权限
 
@@ -378,7 +387,7 @@ function sync() {
 | --- | --- | --- |
 | 后台约 10–20 分钟后运行时被杀 | Android 12+ 的 phantom process killer 会清理 App 的子进程 | 尽量保持前台服务通知可见；必要时 `adb shell settings put global settings_enable_monitor_phantom_procs false`（部分 ROM 用 `device_config put activity_manager max_phantom_processes 2147483647`） |
 | 某些 ROM 上 proot 直接 `Operation not permitted` | 内核禁用了 `ptrace`（部分加固 ROM / 厂商安全中心） | 关闭厂商「应用沙箱/内核加固」，或换用支持 ptrace 的 ROM；这是 proot 的硬前提 |
-| 首次启动解压很慢 | Java 版 xz 单线程解码 + 手机闪存 | 属正常，解压一次即可；进度显示的是已写入条目数 |
+| 首次启动解压很慢 | Java 版 xz 单线程解码 + 手机闪存 | 属正常，解压一次即可；进度按已读取的压缩字节计算（拿不到资产长度时退回条目计数） |
 | 终端里 `git` 报找不到 CA | `ca-certificates.crt` 缺失（自定义构建时） | 重新跑 `scripts/check-runtime.sh` |
 | 打开后整块黑屏，重开 App 才恢复 | WebView 渲染进程被内存压力杀掉 | 现已自动重建 WebView 并重新加载；若仍频繁，说明整机内存紧张，减少同时运行的应用 |
 | 旋转/分屏/改字号后页面重载、滚动位置丢失 | Activity 因配置变化重建 | `configChanges` 已覆盖常见配置，不再重建 |
@@ -389,7 +398,6 @@ function sync() {
 | 授权存储后 `/sdcard` 仍为空 | `/storage/emulated/0` 未挂载或权限未生效 | App 回到前台会自动重启运行时；仍无效则撤销再授予权限，确认系统里是「文件和媒体」 |
 | 息屏一段时间后服务停止 | 电池优化把进程冻结；国产 ROM 还有自启动限制 | 允许忽略电池优化，并在 ROM 的省电/自启动设置里放行 |
 | 打开终端打印 `groups: cannot find name for group ID 3003 / 9997 / 2xxxx / 5xxxx / 99909997` | Android 给应用进程附加了 `inet`、`everybody`、`<uid>_cache`、`all_<uid>`、`u999_everybody` 等补充组，proot 原样带进 guest，而 Ubuntu 的 `/etc/bash.bashrc` 会执行 `$(groups)` 做 sudo 提示 | `ProotLauncher` 传 `OPENCODE_MOBILE_APP_UID`，`oc-runtime` 启动前把这些 gid 写进 `/etc/group`（`uid % 100000` 生成 `u0_aNN` / `u0_aNN_cache` / `all_aNN`） |
-| 打开终端就打印 `groups: cannot find name for group ID 3003 / 9997 / 2xxxx / 5xxxx / 99909997` | Android 给应用进程附加了 `inet`、`everybody`、`<uid>_cache`、`all_<uid>`、`u999_everybody` 等补充组，proot 原样带进 guest，而 Ubuntu 的 `/etc/bash.bashrc` 会执行 `$(groups)` 做 sudo 提示 | `ProotLauncher` 传 `OPENCODE_MOBILE_APP_UID`，`oc-runtime` 启动前把这些 gid 写进 `/etc/group`（按 `uid % 100000` 生成 `u0_aNN` / `u0_aNN_cache` / `all_aNN`） |
 
 ## 11. 与参考应用的差异
 

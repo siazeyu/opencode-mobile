@@ -1,0 +1,46 @@
+name: Runtime
+
+# The runtime is arch-specific (linux/arm64), so it gets its own scheduled job
+# on GitHub's public arm64 runner. Pull requests stay on the faster x86 build
+# job in ci.yml; this one validates the real apt/node/npm extraction and runs
+# the guest smoke tests.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-runtime:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.23.0"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils xz-utils dpkg
+
+      - name: Build and check runtime
+        run: |
+          sudo env "PATH=$PATH" BUILD_DIR="$RUNNER_TEMP/runtime" \
+            ./scripts/build-runtime.sh
+          # The rootfs is root-owned with some 0700 binaries; run the smoke
+          # tests as root as well (as the app would, under its own uid).
+          sudo env "PATH=$PATH" ./scripts/check-runtime.sh "$RUNNER_TEMP/runtime/rootfs"
+          sha256sum app/src/main/assets/runtime-arm64.tar.xz \
+            | tee "$RUNNER_TEMP/runtime.sha256"
+
+      - name: Show package versions for build-to-build comparison
+        run: |
+          grep -E '^(Package|Version):' "$RUNNER_TEMP"/runtime/rootfs/var/lib/dpkg/status \
+            | paste - - | sort > "$RUNNER_TEMP/packages.txt"
+          head -20 "$RUNNER_TEMP/packages.txt"

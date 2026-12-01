@@ -7,6 +7,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
@@ -34,9 +35,46 @@ object TarExtractor {
     ) {
         destination.mkdirs()
         val root = destination.toPath().toAbsolutePath().normalize()
+        val rootReal = root.toRealPath()
         // Every entry belongs to an already-created directory; remembering them
         // avoids tens of thousands of redundant stat/mkdir calls.
         val createdDirs = HashSet<Path>()
+
+        /**
+         * A tar entry could point at a directory that is really a symlink to
+         * outside the extraction root (e.g. `dir` -> `/sdcard`), and the next
+         * entry would then write through it. Resolve the nearest existing
+         * ancestor and reject anything outside the root. Legitimate merged-/usr
+         * links (`/lib` -> `usr/lib`) resolve back inside and still pass.
+         */
+        fun verifyParent(target: Path) {
+            var parent: Path? = target.parent
+            // Directories created by this extractor are known to be real
+            // directories under the root, so the expensive check can be skipped.
+            if (parent != null && createdDirs.contains(parent)) return
+            while (parent != null && !Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+                parent = parent.parent
+            }
+            if (parent == null) return
+            val real = parent.toRealPath()
+            if (!real.startsWith(rootReal)) {
+                throw SecurityException("Blocked symlink escape: $target")
+            }
+        }
+
+        /**
+         * Absolute symlink targets in the archive are guest paths (`/opt/...`).
+         * Interpret them relative to the extraction root so a hostile link to
+         * `/data` does not pass as "inside" while really pointing at host /data.
+         */
+        fun symlinkStaysInGuest(target: Path, linkName: String): Boolean {
+            val resolved = if (linkName.startsWith("/")) {
+                root.resolve(linkName.trimStart('/')).normalize()
+            } else {
+                (target.parent ?: root).resolve(linkName).normalize()
+            }
+            return resolved.startsWith(root)
+        }
 
         fun ensureDir(path: Path) {
             if (createdDirs.contains(path)) return
@@ -66,11 +104,28 @@ object TarExtractor {
 
                             when {
                                 entry.isDirectory -> {
+                                    verifyParent(target)
+                                    // A directory entry must not silently follow a
+                                    // symlink that leaves the root. Links that
+                                    // resolve inside (merged /usr) are kept.
+                                    if (Files.isSymbolicLink(target)) {
+                                        val real = runCatching { target.toRealPath() }.getOrNull()
+                                        if (real == null || !real.startsWith(rootReal)) {
+                                            Files.delete(target)
+                                        }
+                                    }
                                     ensureDir(target)
                                 }
 
                                 entry.isSymbolicLink -> {
+                                    if (!symlinkStaysInGuest(target, entry.linkName)) {
+                                        throw SecurityException(
+                                            "Blocked symlink target: ${entry.linkName}"
+                                        )
+                                    }
+                                    verifyParent(target)
                                     target.parent?.let { ensureDir(it) }
+                                    createdDirs.remove(target)
                                     runCatching { Files.deleteIfExists(target) }
                                     // NIO symlinks are supported on Android 8+, but
                                     // fall back to toybox if the filesystem refuses.
@@ -87,6 +142,7 @@ object TarExtractor {
                                 }
 
                                 entry.isLink -> {
+                                    verifyParent(target)
                                     target.parent?.let { ensureDir(it) }
                                     val linkTarget = root
                                         .resolve(strip(entry.linkName, stripComponents))
@@ -94,19 +150,35 @@ object TarExtractor {
                                     if (!linkTarget.startsWith(root)) {
                                         throw SecurityException("Blocked hard link: ${entry.linkName}")
                                     }
+                                    // A hard link must resolve to a real file inside
+                                    // the root; going through a symlink would let the
+                                    // entry read/write outside it.
+                                    val realLink = runCatching { linkTarget.toRealPath() }.getOrElse {
+                                        throw SecurityException("Blocked hard link: ${entry.linkName}")
+                                    }
+                                    if (!realLink.startsWith(rootReal)) {
+                                        throw SecurityException("Blocked hard link: ${entry.linkName}")
+                                    }
                                     runCatching { Files.deleteIfExists(target) }
-                                    runCatching { Files.createLink(target, linkTarget) }
+                                    runCatching { Files.createLink(target, realLink) }
                                         .onFailure {
                                             // Some Android filesystems refuse link(2);
                                             // a copy is an acceptable fallback.
                                             runCatching {
-                                                Files.copy(linkTarget, target, StandardCopyOption.REPLACE_EXISTING)
+                                                Files.copy(realLink, target, StandardCopyOption.REPLACE_EXISTING)
                                             }
                                         }
                                 }
 
                                 else -> {
+                                    verifyParent(target)
                                     target.parent?.let { ensureDir(it) }
+                                    // CREATE/TRUNCATE would follow an existing
+                                    // symlink at the destination; replace it, and
+                                    // abort if it cannot be removed.
+                                    if (Files.isSymbolicLink(target)) {
+                                        Files.delete(target)
+                                    }
                                     copyEntry(tar, target)
                                     applyMode(target, entry.mode)
                                     if (entry.modTime.time > 0) {

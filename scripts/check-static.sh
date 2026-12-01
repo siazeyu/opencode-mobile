@@ -10,6 +10,15 @@ for f in scripts/*.sh; do
   bash -n "$f"
 done
 
+echo "== script executable bits"
+not_exec="$(git ls-files -s 'scripts/*.sh' | awk '$1 != "100755" { print $4 }')"
+if [ -n "$not_exec" ]; then
+  echo "  scripts must be tracked as executable (100755):" >&2
+  echo "$not_exec" | sed 's/^/    /' >&2
+  exit 1
+fi
+echo "  ok"
+
 echo "== site JavaScript"
 if command -v node >/dev/null 2>&1; then
   node --check docs/assets/site.js

@@ -102,7 +102,10 @@
       }
 
       const assets = Array.isArray(release.assets) ? release.assets : [];
-      const apk = assets.find((asset) => /\.apk$/i.test(asset.name || ""));
+      // A release must never advertise its support/debug APK: the release
+      // asset is the one signed for upgrades and has debuggable=false.
+      const apks = assets.filter((asset) => /\.apk$/i.test(asset.name || ""));
+      const apk = apks.find((asset) => !/debug/i.test(asset.name || "")) || apks[0];
       const size = apk ? formatSize(apk.size) : "";
       if (size) {
         document.querySelectorAll("[data-apk-size]").forEach((el) => {

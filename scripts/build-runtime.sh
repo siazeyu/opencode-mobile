@@ -18,6 +18,12 @@ OUT="$PROJECT_DIR/app/src/main/assets/runtime-arm64.tar.xz"
 
 UBUNTU_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.4-base-arm64.tar.gz"
 UBUNTU_SHA="04207713ece899c3740823d33690441ad3a7f0ded1101aca744e2b0f37ac7ff2"
+# Resolve guest packages from a dated archive snapshot instead of the live
+# mirrors. Without this, two builds of the same commit can install different
+# .deb versions (and therefore produce a different runtime sha, forcing every
+# user to re-extract ~856 MiB on an app-only update). Bump this date together
+# with a deliberate dependency refresh; override only for local testing.
+UBUNTU_SNAPSHOT="${UBUNTU_SNAPSHOT:-20261115T000000Z}"
 NODE_VERSION="v24.23.0"
 NODE_URL="https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-arm64.tar.xz"
 NODE_SHA="2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b"
@@ -40,11 +46,9 @@ wipe() { # dir
 }
 
 need() { command -v "$1" >/dev/null || { echo "missing: $1" >&2; exit 1; }; }
-need curl
-need tar
-need xz
-need sha256sum
-need npm
+for tool in curl tar xz sha256sum npm apt-get dpkg-deb ldconfig; do
+  need "$tool"
+done
 
 mkdir -p "$DL_DIR"
 
@@ -86,7 +90,13 @@ log "install guest packages (apt pointed at the rootfs, no chroot needed)"
 APT_DIR="$BUILD_DIR/apt"
 APT_LISTS="$APT_DIR/lists"
 APT_CACHE="$APT_DIR/cache"
+APT_SOURCES="$APT_DIR/sources.list"
 mkdir -p "$APT_LISTS/partial" "$APT_CACHE/archives/partial"
+cat > "$APT_SOURCES" <<EOF
+deb [arch=arm64] https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT noble main restricted universe multiverse
+deb [arch=arm64] https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT noble-updates main restricted universe multiverse
+deb [arch=arm64] https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT noble-security main restricted universe multiverse
+EOF
 
 apt_guest() {
   apt-get \
@@ -94,8 +104,8 @@ apt_guest() {
     -o Dir::State::extended_states="$ROOTFS/var/lib/apt/extended_states" \
     -o Dir::State::lists="$APT_LISTS" \
     -o Dir::Cache="$APT_CACHE" \
-    -o Dir::Etc::sourcelist=/dev/null \
-    -o Dir::Etc::sourceparts="$ROOTFS/etc/apt/sources.list.d" \
+    -o Dir::Etc::sourcelist="$APT_SOURCES" \
+    -o Dir::Etc::sourceparts=/dev/null \
     -o Dir::Etc::trusted="$ROOTFS/etc/apt/trusted.gpg" \
     -o Dir::Etc::trustedparts="$ROOTFS/etc/apt/trusted.gpg.d" \
     -o APT::Architecture=arm64 \
@@ -362,6 +372,10 @@ find "$ROOTFS/opt/opencode/node_modules" -type f -name '*.md' \
 find "$ROOTFS/opt/opencode/node_modules" -name '*.map' -delete 2>/dev/null || true
 find "$ROOTFS/opt/opencode/node_modules" -type d -name test -prune -exec rm -rf {} + 2>/dev/null || true
 find "$ROOTFS/opt/opencode/node_modules" -type d -name tests -prune -exec rm -rf {} + 2>/dev/null || true
+find "$ROOTFS/opt/opencode/node_modules" -type d -name __tests__ -prune -exec rm -rf {} + 2>/dev/null || true
+# Python ships its full regression suite (~15 MiB uncompressed) under
+# /usr/lib/python3.x/test; nothing in the guest imports it.
+rm -rf "$ROOTFS"/usr/lib/python3*/test || true
 
 # Node's official build keeps symbols and debug sections that no guest uses;
 # they are ~19 MB of the uncompressed rootfs.
@@ -377,10 +391,16 @@ du -sh "$ROOTFS/opt/opencode/node_modules" "$ROOTFS/opt/node" 2>/dev/null
 log "pack runtime-arm64.tar.xz"
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
-tar -C "$ROOTFS" -cf - --numeric-owner \
+# Normalise the archive metadata and keep xz single-threaded so the same
+# rootfs produces the same sha256 on every build: tar's ordering, mtimes and
+# ownership are fixed, and xz -T1 avoids thread-count-dependent block sizes.
+# (A different xz/ldconfig version still changes the bytes; build inside the
+# same Ubuntu 24.04 arm64 environment when comparing shas.)
+tar -C "$ROOTFS" -cf - \
+  --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
   --exclude=./proc/* --exclude=./sys/* --exclude=./dev/* \
   --exclude=./tmp/* \
-  . | xz -T0 -3 -c > "$OUT"
+  . | xz -T1 -3 -c > "$OUT"
 
 log "done"
 ls -lh "$OUT"

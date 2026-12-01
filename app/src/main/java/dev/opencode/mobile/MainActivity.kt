@@ -687,6 +687,11 @@ class MainActivity : Activity() {
         contentDisposition: String?,
         mimeType: String?
     ) {
+        val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull()
+        if (scheme != "http" && scheme != "https") {
+            toast(R.string.download_failed)
+            return
+        }
         val started = runCatching {
             val request = DownloadManager.Request(Uri.parse(url))
             if (!mimeType.isNullOrBlank()) request.setMimeType(mimeType)
@@ -745,6 +750,16 @@ class MainActivity : Activity() {
                 request: WebResourceRequest
             ): Boolean {
                 val uri = request.url
+                val scheme = uri.scheme?.lowercase()
+                // Web content must not be able to fire arbitrary intents
+                // (intent://, market://, tel:, file:// ...). Only normal web
+                // links and mailto leave the WebView.
+                if (scheme != "http" && scheme != "https") {
+                    if (scheme == "mailto") {
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    }
+                    return true
+                }
                 val host = uri.host ?: return false
                 // Only the currently configured runtime port is ours. Any other
                 // loopback service on the phone belongs to someone else.

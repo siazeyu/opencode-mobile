@@ -92,12 +92,15 @@
 
 ### 0. 依赖
 
-运行时构建机需要 **linux/arm64**，以及 `curl xz-utils npm apt dpkg lsb-release`（`ldconfig`、`readelf`）。
+运行时构建机需要 **linux/arm64 的 Ubuntu 24.04**，以及 `curl xz-utils npm apt dpkg binutils lsb-release`（`ldconfig`、`readelf`）。
 打 APK 需要 JDK 17+ 与：
 
 ```bash
-sudo apt install aapt apksigner zipalign openjdk-17-jdk
+sudo apt install aapt apksigner zipalign openjdk-17-jdk patchelf binutils zip unzip
 ```
+
+`patchelf`/`binutils` 只在 `scripts/fetch-proot.sh` 与 `scripts/check-runtime.sh` 用到；
+`zip`/`unzip` 供打包脚本与 Kotlin 编译器解压。
 
 `scripts/build-apk.sh` 会自己下载 Kotlin 编译器、Android API 28 平台包、R8、`commons-compress`、
 `xz`（全部校验 SHA256），**不需要 Android SDK 或 Gradle**。
@@ -120,13 +123,22 @@ Gradle、打包脚本与发布文档都读它。
 3. **不依赖 chroot** 地安装 git / python3 / ripgrep / curl / ca-certificates 等：
    把 apt 的 `Dir::State`、`Dir::Cache` 指向 rootfs，`--download-only` 解析依赖，
    再用 `dpkg-deb --extract` 展开，最后 `ldconfig -r` 重建 `ld.so.cache`、
-   合并出 `ca-certificates.crt`（这一步等价于包管理器 postinst 的关键副作用）；
+   合并出 `ca-certificates.crt`（这一步等价于包管理器 postinst 的关键副作用）。
+   软件源固定在 `snapshot.ubuntu.com` 的日期快照（默认 `20261115T000000Z`），
+   同一份代码不会因为上游更新而装出不同的包版本；升级依赖时再显式改
+   `UBUNTU_SNAPSHOT`；
 4. `npm ci` 安装 `@opencode/cli@2.4.3` 与 `@openchamber/web@2.8.2`，依赖树由
    `scripts/runtime/package-lock.json` 固定（不再随构建时间漂移）；
 5. 只保留 arm64 的 opencode 二进制（`opencode.exe` 改成指向它的软链）；
 6. 删掉文档、缓存、其它架构的二进制、TypeScript 类型声明，并 strip Node 的调试符号；
 7. 生成 `/usr/local/bin/oc-runtime` 入口；
-8. 以 `xz -T0 -3` 打成 `runtime-arm64.tar.xz`，并写入 `runtime-version.txt`（sha256）。
+8. 以 `tar --sort=name --mtime=@0 --owner=0 --group=0` + `xz -T1 -3` 打成
+   `runtime-arm64.tar.xz`，并写入 `runtime-version.txt`（sha256）。
+
+> 归档元数据（顺序、时间、属主）已归一化，xz 也固定单线程，因此在同一套
+> Ubuntu 24.04 arm64 工具链上重建会得到**相同的 sha256**；只有内容真的变化时
+> 用户才需要重新解压。宿主 `xz`/`ldconfig` 版本不同仍可能改变字节，发布前
+> 请在固定的构建环境里比对 `runtime-version.txt`。
 
 > 版本是刻意锁定的：`@openchamber/web@2.8.2` 要求 Node ≥ 24.14 与 `opencode ≥ 2.2.4`，
 > 对应 Node 24.23.0 + OpenCode 2.4.3。三者必须一起升级，旧组合会被新版直接拒绝启动。
@@ -180,6 +192,21 @@ Kotlin → `d8`（R8 的 dexer）打包 Kotlin 标准库、`commons-compress`、
 > **签名密钥必须备份。** `signing/debug.keystore` 不进 Git。丢失后所有已安装用户都无法
 > 覆盖升级，只能卸载重装（会删除运行时、工作区与 `files/home`）。密钥缺失时打包脚本
 > 会直接失败；确认是全新安装线后才加 `ALLOW_NEW_KEY=1` 生成新密钥。
+
+### 4. 发布
+
+发布脚本只上传**正式包**（`opencode-mobile-release.apk`）与 `SHA256SUMS`，不会把
+可调试的支持包一起传上去（官网会优先选择非 `debug` 的 APK）：
+
+```bash
+# 先改 version.properties，提交并推送
+git tag --list | tail            # 确认新版本号未被占用
+./scripts/release.sh --dry-run   # 全量构建 + 校验和，不发布
+./scripts/release.sh --yes       # 创建 tag 与 GitHub Release
+```
+
+`--yes` 需要本机已安装并登录 `gh`，并存在 `signing/debug.keystore`；脚本会拒绝
+脏工作区、非 `main` 分支、已存在的 tag 和带 debuggable 标记的 APK。
 
 ## 首次启动
 
@@ -281,10 +308,14 @@ WebView 回到底时按返回键：
 
 与参考应用不同，本项目默认关闭了所有对外入口：
 
-* Web UI 只绑定 `127.0.0.1`，不启用 LAN；
-* WebView 只允许访问当前运行时端口，其它 `127.0.0.1` 服务会被交给系统浏览器处理；
+* Web UI 只绑定 `127.0.0.1`，不启用 LAN；同设备的其它 App 仍可能连到该端口，
+  但没有随机生成的 256 位密码无法登录；
+* WebView 只允许导航到当前运行时端口，其它 `127.0.0.1` 服务会交给系统浏览器处理；
+  非 `http(s)`/`mailto` 的 scheme（`intent://`、`market://`、`file://` 等）一律拦截，
+  网页不能借此触发任意 Intent；
 * 密码为 32 字节随机 Base64URL，端口为随机高端口，均存在 App 私有 SharedPreferences；
 * `network_security_config` 只对 `127.0.0.1` / `localhost` 放行明文，**不信任用户 CA**；
+* 解压器拒绝 `..` 路径、越界硬链接，以及解析后落在 rootfs 之外的软链接；
 * 发布包 `android:debuggable="false"`，关闭 WebView 远程调试；只有 `--debug` 包可 `run-as`；
 * 麦克风权限只在网页真的请求 `getUserMedia` 时才申请，拒绝后网页降级为无听写；
 * 不实现 SSH、文件服务器、能力服务器等对外服务；
@@ -296,8 +327,15 @@ WebView 回到底时按返回键：
   `targetSdk ≥ 29` 会被 SELinux 禁止 `execve`，Termux 同样如此）。副作用是无法上架
   Google Play，安装时可能看到「为旧版 Android 构建」提示。
 * 仅 arm64-v8a；不支持 32 位设备与 x86 模拟器。
-* 运行时解压后约 856 MiB，APK 约 224 MB；首次解压建议预留 1.5 GB 可用空间。
-* 没有做增量更新：换版本需要重新打包 `assets/runtime-arm64.tar.xz`。
+* 运行时解压后约 856 MiB（`du` 口径），APK 约 220 MB；首次解压建议预留 1.5 GB 可用空间。
+* 没有做增量更新：运行时归档 sha256 变化时需要重新解压；构建脚本已尽量让相同
+  输入产生相同归档，但仍受宿主工具链版本影响。
+* **运行时升级会重建 rootfs**（`files/runtime/rootfs`），在 guest 里用
+  `apt install`、`npm -g`、`pip install` 装进 `/usr`、`/opt`、`/etc` 的东西会丢失。
+  需要长期保留的内容请放在 `$HOME`（`/root`）、工作区，或写进运行时构建脚本。
+* proot **不是安全沙箱**：guest 里的进程仍以应用 uid 运行，也不隔离网络与其它
+  App。请只运行可信的代码；回环 Web UI 虽然使用随机端口与 256 位密码，同设备的
+  其它 App 理论上仍可扫描到端口（没有密码无法登录）。
 * 未在真机上验证 proot 启动链路（本仓库的构建机只能验证到 Node/OpenChamber 层），
   首次上机请按 `docs/ARCHITECTURE.md` 的自检清单逐项确认。
 
