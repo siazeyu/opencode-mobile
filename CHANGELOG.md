@@ -33,6 +33,8 @@
   `.node` 误报为缺库。
 - apt 对快照镜像的瞬时 503 整步重试（`Acquire::Retries` + 最多 5 次），运行时构建
   不再因一次网络抖动直接失败。
+- `jniLibs/arm64-v8a/*.so` 纳入版本控制，Release 工作流可在干净 checkout 上直接
+  构建 APK，不再依赖本地预先运行 `fetch-proot.sh`。
 
 ### 新增
 

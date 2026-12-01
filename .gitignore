@@ -10,8 +10,8 @@ captures/
 app/src/main/assets/runtime-arm64.tar.xz
 app/src/main/assets/runtime-version.txt
 
-# Generated proot binaries (rebuild with scripts/fetch-proot.sh)
-app/src/main/jniLibs/arm64-v8a/*.so
+# proot native libraries are intentionally tracked: the Release workflow must
+# be able to build an APK from a clean checkout. Regenerate with scripts/fetch-proot.sh.
 
 # APK signing key: keep the same key so updates can replace the app
 # without uninstalling it (uninstall deletes all app data).
