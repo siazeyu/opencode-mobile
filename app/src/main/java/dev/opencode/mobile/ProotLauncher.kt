@@ -50,10 +50,17 @@ class ProotLauncher(private val context: Context) {
 
         // The phone's shared storage only exists after the user grants the
         // permission; without it the guest simply runs without /sdcard.
-        StorageAccess.sharedStorage()?.let { shared ->
-            File(home, "storage").mkdirs()
+        val shared = StorageAccess.sharedStorage(context)
+        val storageDir = File(home, "storage")
+        if (shared != null) {
+            storageDir.mkdirs()
             File(rootfs, "root/storage").mkdirs()
             args += listOf("-b", "${shared.absolutePath}:/root/storage")
+        } else if (storageDir.isDirectory && storageDir.list()?.isEmpty() == true) {
+            // Leftover mount point from an install that had the permission.
+            // oc-runtime links /sdcard whenever /root/storage exists, so remove
+            // it instead of exposing an empty directory to the guest.
+            storageDir.delete()
         }
 
         // User-defined folders, always under /root/disks/<name>. The mount

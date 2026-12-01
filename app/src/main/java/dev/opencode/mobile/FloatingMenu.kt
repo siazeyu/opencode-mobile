@@ -127,9 +127,17 @@ class FloatingMenu(
     }
 
     private fun open() {
+        // The bubble animates in from the dock edge; lay the menu out against
+        // where it will end up, not against the half-off-screen start position.
+        var anchorX = bubble.x
         if (docked) {
+            anchorX = if (dockLeft) {
+                dp(8).toFloat()
+            } else {
+                (root.width - bubble.width - dp(8)).toFloat()
+            }
             bubble.animate()
-                .x(if (dockLeft) dp(8).toFloat() else (root.width - bubble.width - dp(8)).toFloat())
+                .x(anchorX)
                 .alpha(0.95f)
                 .setDuration(160)
                 .start()
@@ -154,21 +162,21 @@ class FloatingMenu(
         menu.visibility = View.VISIBLE
         menu.alpha = 0f
         menu.post {
-            positionMenu()
+            positionMenu(anchorX)
             menu.animate().alpha(1f).setDuration(120).start()
         }
     }
 
-    private fun positionMenu() {
+    private fun positionMenu(anchorX: Float = bubble.x) {
         val margin = dp(8).toFloat()
         val gap = dp(10).toFloat()
         val width = menu.width
         val height = menu.height
 
-        var x = if (bubble.x + bubble.width / 2f < root.width / 2f) {
-            bubble.x + bubble.width + gap
+        var x = if (anchorX + bubble.width / 2f < root.width / 2f) {
+            anchorX + bubble.width + gap
         } else {
-            bubble.x - width - gap
+            anchorX - width - gap
         }
         x = x.coerceIn(margin, (root.width - width - margin).coerceAtLeast(margin))
 

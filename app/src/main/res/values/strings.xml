@@ -7,8 +7,8 @@
     <string name="status_starting">正在启动 OpenCode…</string>
     <string name="status_ready">已就绪</string>
     <string name="status_error">启动失败</string>
+    <string name="status_stopped">运行时已停止，点重试重新启动</string>
     <string name="status_login_failed">登录本地服务失败，请点重试</string>
-    <string name="status_stop_timeout">上一个运行时还在停止，请稍后再试</string>
     <string name="retry">重试</string>
     <string name="stop">停止</string>
     <string name="allow">允许</string>

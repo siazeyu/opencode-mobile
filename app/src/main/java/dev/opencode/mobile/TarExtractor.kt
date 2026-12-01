@@ -27,6 +27,9 @@ object TarExtractor {
     /** 0644 is what the filesystem already produces; skip the extra chmod syscall. */
     private const val MODE_DEFAULT_FILE = 0x1A4
 
+    /** 0755 is what createDirectories() produces; only special modes need a chmod. */
+    private const val MODE_DEFAULT_DIR = 0x1ED
+
     fun extractXz(
         input: InputStream,
         destination: File,
@@ -115,6 +118,13 @@ object TarExtractor {
                                         }
                                     }
                                     ensureDir(target)
+                                    // Directory modes matter: private dirs and
+                                    // the world-writable /tmp would otherwise
+                                    // all end up 0755.
+                                    if ((entry.mode and 0x1FF) != MODE_DEFAULT_DIR) {
+                                        applyMode(target, entry.mode)
+                                    }
+                                    applySpecialMode(target, entry.mode)
                                 }
 
                                 entry.isSymbolicLink -> {
@@ -240,5 +250,21 @@ object TarExtractor {
         if (mode and 0b000_000_010 != 0) permissions += PosixFilePermission.OTHERS_WRITE
         if (mode and 0b000_000_001 != 0) permissions += PosixFilePermission.OTHERS_EXECUTE
         runCatching { Files.setPosixFilePermissions(path, permissions) }
+    }
+
+    /**
+     * PosixFilePermission cannot express the sticky or setgid bits, so the
+     * archive's 1777 /tmp and /var/tmp would lose their protection. Let toybox
+     * apply the full mode (the same fallback the symlink branch uses).
+     */
+    private fun applySpecialMode(path: Path, mode: Int) {
+        if ((mode and 0x600) == 0) return
+        runCatching {
+            ProcessBuilder(
+                "/system/bin/chmod",
+                Integer.toOctalString(mode and 0xFFF),
+                path.toString()
+            ).redirectErrorStream(true).start().waitFor()
+        }
     }
 }

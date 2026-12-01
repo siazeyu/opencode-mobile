@@ -46,6 +46,12 @@ class SpeechBridge(
     private var pendingSpeechChunks = 0
     private var speaking = false
     private var destroyed = false
+    /**
+     * Written on the main thread, read from the JavaScript bridge thread, so
+     * the reference itself must be visible across threads. The array is built
+     * completely before the assignment, so a reader never sees a partial one.
+     */
+    @Volatile
     private var voices = defaultVoices()
 
     private val utteranceListener = object : UtteranceProgressListener() {
@@ -83,8 +89,9 @@ class SpeechBridge(
             main.post {
                 pendingSpeechChunks = 0
                 emitSpeechError(utteranceId, "synthesis-failed")
-                emitSpeechEnd(utteranceId)
-                currentUtteranceId = null
+                // onStart may never have fired, and emitSpeechEnd() is a no-op
+                // while "speaking" is false; the page still needs onend.
+                forceSpeechEnd(utteranceId)
             }
         }
     }

@@ -70,7 +70,7 @@ class MainActivity : Activity() {
 
     private val prefs by lazy { Prefs(this) }
     private val mounts by lazy { MountStore(this) }
-    private val speechBridge by lazy { SpeechBridge(this) { webView } }
+    private var speechBridge: SpeechBridge? = null
 
     @Volatile
     private var loaded = false
@@ -159,11 +159,18 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.resumeTimers()
+        }
 
         // The user may have granted storage from the system settings and come
-        // back before the runtime was ever started.
+        // back before the runtime was ever started. If the permission is still
+        // missing (settings was left without granting, or the system dialog was
+        // dismissed), ask again instead of waiting forever on "preparing".
         if (!runtimeStarted) {
-            if (!awaitingStorage && !shouldAskForStorage()) startRuntime()
+            if (awaitingStorage) return
+            if (shouldAskForStorage()) askForStorage() else startRuntime()
             return
         }
 
@@ -177,6 +184,18 @@ class MainActivity : Activity() {
             prefs.storageMounted = StorageAccess.hasPermission(this)
             RuntimeService.restart(this)
         }
+    }
+
+    override fun onPause() {
+        // The terminal polls the server continuously; stopping its timers while
+        // the app is in the background avoids waking the CPU for a page nobody
+        // is looking at. onResume() reverses this. Only pause once the page is
+        // on screen, so a load started during the transition is not held back.
+        if (::webView.isInitialized && pageShown) {
+            webView.onPause()
+            webView.pauseTimers()
+        }
+        super.onPause()
     }
 
     private fun storageExpected(): Boolean = StorageAccess.hasPermission(this)
@@ -231,9 +250,9 @@ class MainActivity : Activity() {
             pendingSpeechLang = null
             if (speechId != null) {
                 if (granted) {
-                    speechBridge.beginRecognition(speechId, speechLang ?: "en-US")
+                    ensureSpeechBridge().beginRecognition(speechId, speechLang ?: "en-US")
                 } else {
-                    speechBridge.onMicPermissionDenied(speechId)
+                    ensureSpeechBridge().onMicPermissionDenied(speechId)
                 }
             }
             return
@@ -246,7 +265,14 @@ class MainActivity : Activity() {
         val granted = grantResults.isNotEmpty() &&
             grantResults.all { it == PackageManager.PERMISSION_GRANTED }
         if (granted) {
-            startRuntime()
+            if (!runtimeStarted) {
+                startRuntime()
+            } else if (!prefs.storageMounted) {
+                // Granted from the permissions menu after the runtime started:
+                // the bind mount is decided at launch, so restart to add it.
+                prefs.storageMounted = true
+                RuntimeService.restart(this)
+            }
         } else {
             AlertDialog.Builder(this)
                 .setTitle(R.string.storage_denied_title)
@@ -295,7 +321,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        speechBridge.destroy()
+        speechBridge?.destroy()
+        speechBridge = null
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         pendingPermissionRequest?.deny()
@@ -303,8 +330,30 @@ class MainActivity : Activity() {
         pendingSpeechId = null
         pendingSpeechLang = null
         RuntimeState.removeListener(stateListener)
+
+        // A destroyed activity must not leave its renderer and JS bridge alive:
+        // the native WebView outlives the Java object and keeps the Activity
+        // (and its handlers) reachable.
+        if (::webView.isInitialized) {
+            runCatching {
+                webView.stopLoading()
+                webView.loadUrl("about:blank")
+                webView.clearHistory()
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.removeAllViews()
+                webView.destroy()
+            }
+        }
         super.onDestroy()
     }
+
+    /**
+     * Created on first use so a session that never touches voice does not start
+     * a TTS engine. The WebView JavaScript interface needs an instance, so in
+     * practice this happens while configuring the view.
+     */
+    private fun ensureSpeechBridge(): SpeechBridge =
+        speechBridge ?: SpeechBridge(this) { webView }.also { speechBridge = it }
 
     /**
      * SpeechRecognizer needs RECORD_AUDIO even though dictation never calls
@@ -315,7 +364,7 @@ class MainActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         ) {
-            speechBridge.beginRecognition(id, lang)
+            ensureSpeechBridge().beginRecognition(id, lang)
             return
         }
         pendingSpeechId = id
@@ -418,7 +467,15 @@ class MainActivity : Activity() {
             else -> "/storage/$volume"
         }
         val path = if (relative.isEmpty()) File(base) else File(base, relative)
-        return path.takeIf { it.isDirectory && it.canRead() }?.absolutePath
+        // Resolve ".." from a hostile document id before trusting the path, and
+        // reject read-only volumes: proot binds them read-write.
+        val canonical = runCatching { path.canonicalFile }.getOrNull() ?: return null
+        val baseCanonical = runCatching { File(base).canonicalFile }.getOrNull() ?: return null
+        val insideBase = canonical == baseCanonical ||
+            canonical.path.startsWith(baseCanonical.path + File.separator)
+        return canonical.takeIf {
+            insideBase && it.isDirectory && it.canRead() && it.canWrite()
+        }?.absolutePath
     }
 
     private fun askMountName(path: String) {
@@ -650,6 +707,8 @@ class MainActivity : Activity() {
         Thread {
             val cookies = runCatching { login(url, password) }.getOrElse { emptyList() }
             runOnUiThread {
+                // The login round trip can outlive the activity (rotate, back).
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (cookies.isEmpty()) {
                     // A restarting server refuses the login for a moment. READY
                     // is emitted when /health answers, but the auth route can
@@ -664,9 +723,11 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 loginRetries = 0
-                // CookieManager must be touched on the UI thread.
+                // Pass the whole Set-Cookie value: trimming at the first ';'
+                // drops HttpOnly/Path/SameSite, and the session cookie then
+                // disappears on the next navigation.
                 val manager = CookieManager.getInstance()
-                cookies.forEach { manager.setCookie(url, it.substringBefore(';')) }
+                cookies.forEach { manager.setCookie(url, it) }
                 manager.flush()
                 webView.loadUrl("$url/")
             }
@@ -762,7 +823,9 @@ class MainActivity : Activity() {
             databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
-            allowContentAccess = false
+            // File uploads come back from the chooser as content:// URIs; the
+            // WebView cannot read them with content access disabled.
+            allowContentAccess = true
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
@@ -777,7 +840,7 @@ class MainActivity : Activity() {
         // The system WebView does not reliably expose the Web Speech API on
         // Android. The injected JS layer uses this bridge for dictation and
         // reading messages aloud.
-        webView.addJavascriptInterface(speechBridge, "OpenCodeMobileSpeech")
+        webView.addJavascriptInterface(ensureSpeechBridge(), "OpenCodeMobileSpeech")
 
         // Downloads triggered by the web UI otherwise do nothing in a WebView.
         // DownloadManager gets the loopback session cookie so authenticated
@@ -975,8 +1038,13 @@ class MainActivity : Activity() {
         val connection = URL(url).openConnection() as HttpURLConnection
         return try {
             connection.requestMethod = "GET"
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 10_000
+            // This runs on the WebView's interception thread, so it must never
+            // hold up the first paint for long.
+            connection.connectTimeout = 3_000
+            connection.readTimeout = 5_000
+            // A redirect (usually to /login) must reach the WebView: returning
+            // the body here would keep the old base URL.
+            connection.instanceFollowRedirects = false
             connection.setRequestProperty("Accept", "text/html,application/xhtml+xml")
             // Read the raw body so the injected bytes are valid UTF-8 HTML.
             connection.setRequestProperty("Accept-Encoding", "identity")
@@ -1067,7 +1135,7 @@ class MainActivity : Activity() {
     }
 
     private fun probePage(view: WebView, url: String, isShell: Boolean) {
-        if (view !== webView) return
+        if (view !== webView || isFinishing || isDestroyed) return
         if (view.url != url) return // the user navigated again in the meantime
         val script = "(function(){" +
             "var r=document.getElementById('root');" +

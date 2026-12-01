@@ -4,11 +4,18 @@ name: Release
 # publishes it with SHA256SUMS. Runs on GitHub's arm64 runner so the heavy
 # runtime build does not depend on a local machine.
 #
+# Every push to main checks version.properties: when v<versionName> does not
+# exist yet, the runtime and APK are built and the release is published. A push
+# that does not bump the version only runs the cheap check job, and a manual
+# dry run always builds but never publishes.
+#
 # Required repository secret: SIGNING_KEYSTORE_B64 — base64 of
 # signing/debug.keystore (the key that signed the previous release). The build
 # fails if its certificate does not match the fingerprint pinned in
 # scripts/build-apk.sh, so a wrong secret can never publish an uninstallable APK.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -24,7 +31,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Decide before spending an hour on the arm64 runner. The version is the
+  # single source of truth, so a missing tag means "this commit is a release".
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version
+        id: version
+        run: |
+          VERSION="$(sed -n 's/^versionName=//p' version.properties | tr -d '[:space:]')"
+          [ -n "$VERSION" ] || {
+            echo "::error::version.properties has no versionName"
+            exit 1
+          }
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Is this version already published?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::notice::$TAG is already published; nothing to build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$TAG is not published yet; building it."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   release:
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
@@ -35,6 +83,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.23.0"
+
+      # A release must not be the first place a version/secret/link regression
+      # is noticed.
+      - name: Static checks
+        run: ./scripts/check-static.sh
 
       - name: Install build tools
         run: |
@@ -79,12 +132,11 @@ jobs:
           sha256sum app/src/main/assets/runtime-arm64.tar.xz
 
       - name: Publish the release
-        if: ${{ !inputs.dry_run }}
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="$(sed -n 's/^versionName=//p' version.properties | tr -d '[:space:]')"
-          TAG="v$VERSION"
+          TAG="${{ needs.check.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::release $TAG already exists"
             exit 1

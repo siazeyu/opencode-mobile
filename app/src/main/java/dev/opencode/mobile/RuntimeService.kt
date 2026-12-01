@@ -37,11 +37,22 @@ class RuntimeService : Service() {
     @Volatile
     private var process: Process? = null
 
+    /**
+     * proot adopted from a previous app process. Android kills the app but not
+     * its child proot, so the replacement service has no [Process] handle for
+     * it; the pid is what makes Stop work again.
+     */
+    @Volatile
+    private var orphanPid: Int? = null
+
     @Volatile
     private var worker: Thread? = null
 
     @Volatile
     private var stopping = false
+
+    @Volatile
+    private var destroyed = false
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -52,6 +63,15 @@ class RuntimeService : Service() {
 
     private val prefs by lazy { Prefs(this) }
     private val launcher by lazy { ProotLauncher(this) }
+
+    /**
+     * The rootfs path is in the proot command line (`-r <rootfs>`) and, unlike
+     * nativeLibraryDir, does not change when the APK is updated: an orphan left
+     * by the previous version must still be recognized and stopped.
+     */
+    private val prootMarker: String by lazy {
+        File(filesDir, "runtime/rootfs").absolutePath
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -85,16 +105,31 @@ class RuntimeService : Service() {
             }
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.status_starting)))
+        // Opening the app again must not overwrite "ready" with "starting": the
+        // worker is already alive, so nothing would replace that text.
+        val text = when (RuntimeState.phase) {
+            RuntimeState.Phase.READY -> getString(R.string.status_ready)
+            RuntimeState.Phase.ERROR -> getString(R.string.status_error)
+            else -> getString(R.string.status_starting)
+        }
+        startForeground(NOTIFICATION_ID, buildNotification(text))
         startWorker()
         return START_STICKY
     }
 
     override fun onDestroy() {
+        destroyed = true
         stopRuntime()
         releaseLocks()
         unwatchNetwork()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        // The UI keeps showing the last page when the runtime is stopped from
+        // the notification; tell it so it can offer a retry.
+        if (RuntimeState.phase != RuntimeState.Phase.ERROR &&
+            RuntimeState.phase != RuntimeState.Phase.IDLE
+        ) {
+            RuntimeState.update(RuntimeState.Phase.ERROR, getString(R.string.status_stopped))
+        }
         super.onDestroy()
     }
 
@@ -175,6 +210,7 @@ class RuntimeService : Service() {
 
     private fun startWorker(force: Boolean = false) {
         synchronized(this) {
+            if (destroyed) return
             val current = worker
             if (current != null && current.isAlive) {
                 if (!force) return
@@ -182,9 +218,16 @@ class RuntimeService : Service() {
                 // server) and give proot a moment to die before starting the
                 // replacement; stacking two runtimes would fight over the port.
                 current.interrupt()
-                runCatching { current.join(5000) }
+                runCatching { current.join(STOP_JOIN_MS) }
                 if (current.isAlive) {
-                    fail(getString(R.string.status_stop_timeout))
+                    // A non-interruptible step (a large delete, a blocked asset
+                    // read) is still running. Starting a second proot now would
+                    // fight over the port, so wait for it in the background
+                    // instead of leaving the runtime dead.
+                    Thread({
+                        runCatching { current.join() }
+                        startWorker()
+                    }, "runtime-restart-wait").apply { isDaemon = true }.start()
                     return
                 }
             }
@@ -217,12 +260,26 @@ class RuntimeService : Service() {
             // A previous service instance may still own a healthy server, but a
             // random loopback port can also belong to some other app: only reuse
             // it when /health proves it is OpenChamber.
+            val leftover = findOrphanRuntime()
             if (isServerUp(port)) {
-                if (isOpenChamber(port)) {
+                // Adopting requires a live proot: a bare node process whose
+                // tracer died cannot resolve guest paths and will fail later.
+                if (leftover != null && isOpenChamber(port)) {
+                    orphanPid = leftover
                     markReady(port)
                     return
                 }
                 port = rerollPort()
+            }
+            // Any other leftover would compete with the runtime started below.
+            if (leftover != null) {
+                killOrphanRuntime(leftover)
+                // Let it exit before starting, otherwise both proots can race
+                // for the same port.
+                val until = System.currentTimeMillis() + ORPHAN_KILL_GRACE_MS
+                while (System.currentTimeMillis() < until && isRuntimeProcess(leftover)) {
+                    Thread.sleep(100)
+                }
             }
 
             RuntimeState.update(RuntimeState.Phase.STARTING, getString(R.string.status_starting))
@@ -253,7 +310,9 @@ class RuntimeService : Service() {
             var ready = false
             while (System.currentTimeMillis() < deadline) {
                 if (stopping || !started.isAlive) break
-                if (isServerUp(port)) {
+                // A bare listening socket is not enough: another app may have
+                // grabbed the port while proot was starting.
+                if (isServerUp(port) && isOpenChamber(port)) {
                     ready = true
                     break
                 }
@@ -309,12 +368,54 @@ class RuntimeService : Service() {
         if (current != null && current !== Thread.currentThread()) {
             runCatching { current.interrupt() }
         }
-        val p = process ?: return
+        val p = process
         process = null
-        runCatching {
-            p.destroy()
-            if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+        if (p != null) {
+            runCatching {
+                p.destroy()
+                if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+            }
         }
+        // An adopted runtime has no Process handle; kill it by pid.
+        val adopted = orphanPid
+        orphanPid = null
+        killOrphanRuntime(adopted)
+    }
+
+    /**
+     * proot keeps running when Android kills the app process, and the new
+     * service instance cannot reach it through a Process handle. Find it by
+     * looking for our rootfs in the command line of this uid's /proc entries.
+     */
+    private fun findOrphanRuntime(): Int? = runCatching {
+        val self = android.os.Process.myPid()
+        File("/proc").listFiles()?.firstNotNullOfOrNull { entry ->
+            val pid = entry.name.toIntOrNull() ?: return@firstNotNullOfOrNull null
+            if (pid == self) return@firstNotNullOfOrNull null
+            if (isRuntimeProcess(pid)) pid else null
+        }
+    }.getOrNull()
+
+    /** Guards against signalling a recycled pid. */
+    private fun isRuntimeProcess(pid: Int): Boolean = runCatching {
+        File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).contains(prootMarker)
+    }.getOrDefault(false)
+
+    private fun killOrphanRuntime(pid: Int?) {
+        if (pid == null || !isRuntimeProcess(pid)) return
+        // SIGTERM lets proot's --kill-on-exit take the guest processes with it.
+        // SIGKILL cannot be handled, so use it only after a short grace period
+        // (and off the caller's thread: this may run from onDestroy).
+        runCatching { android.os.Process.sendSignal(pid, 15) }
+        Thread({
+            val deadline = System.currentTimeMillis() + ORPHAN_KILL_GRACE_MS
+            while (System.currentTimeMillis() < deadline && isRuntimeProcess(pid)) {
+                runCatching { Thread.sleep(100) }
+            }
+            if (isRuntimeProcess(pid)) {
+                runCatching { android.os.Process.sendSignal(pid, 9) }
+            }
+        }, "runtime-orphan-kill").apply { isDaemon = true }.start()
     }
 
     /**
@@ -452,6 +553,8 @@ class RuntimeService : Service() {
         private const val CHANNEL_ID = "runtime"
         private const val NOTIFICATION_ID = 1001
         private const val STARTUP_TIMEOUT_MS = 180_000L
+        private const val STOP_JOIN_MS = 5_000L
+        private const val ORPHAN_KILL_GRACE_MS = 2_000L
         private const val MAX_LOG_BYTES = 4L * 1024 * 1024
         private const val LOG_BUFFER_BYTES = 64 * 1024
         private const val DNS_REFRESH_INTERVAL_MS = 3_000L

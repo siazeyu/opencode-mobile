@@ -35,7 +35,13 @@ class MountStore(context: Context) {
                 val item = array.optJSONObject(index) ?: return@mapNotNull null
                 val name = item.optString("name")
                 val host = item.optString("path")
-                if (name.isBlank() || host.isBlank()) null else DiskMount(name, host)
+                // Re-validate on read: the name becomes part of the proot
+                // command line, and a corrupted entry must not pass through.
+                if (!DiskMount.isValidName(name) || !host.startsWith("/")) {
+                    null
+                } else {
+                    DiskMount(name, host)
+                }
             }
         }.getOrDefault(emptyList())
     }

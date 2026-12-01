@@ -62,6 +62,7 @@ class RuntimeInstaller(private val context: Context) {
             // An install created before the home split still keeps everything
             // inside the rootfs; move it out exactly once.
             migrateLegacyHome(onProgress)
+            repairGuestModes()
             onProgress("运行时已就绪")
             return
         }
@@ -139,7 +140,27 @@ class RuntimeInstaller(private val context: Context) {
         // overwriting something the user already has there.
         ensureHomeDirs()
         preserveHome()
+        repairGuestModes()
         refreshNetwork()
+    }
+
+    /**
+     * PosixFilePermission cannot express the sticky bit, so a rootfs extracted
+     * before the extractor kept directory modes has a 0755 /tmp. Repair it once
+     * (the marker makes later starts free); fresh installs are already correct.
+     */
+    private fun repairGuestModes() {
+        val marker = File(runtimeDir, MODE_MARKER)
+        if (marker.isFile) return
+        val tmp = File(rootfsDir, "tmp")
+        if (!tmp.isDirectory) return
+        val repaired = runCatching {
+            ProcessBuilder("/system/bin/chmod", "1777", tmp.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+                .waitFor() == 0
+        }.getOrDefault(false)
+        if (repaired) runCatching { marker.writeText("1") }
     }
 
     /**
@@ -173,12 +194,14 @@ class RuntimeInstaller(private val context: Context) {
         listOf(
             "",
             "workspace",
-            "storage",
             "disks",
             ".config/opencode",
             ".local/share/opencode",
             ".cache"
         ).forEach { File(homeDir, it).mkdirs() }
+        // "storage" is deliberately absent: ProotLauncher creates it only when
+        // the shared-storage permission is granted, and oc-runtime links
+        // /sdcard whenever it exists.
     }
 
     /**
@@ -267,6 +290,7 @@ class RuntimeInstaller(private val context: Context) {
         private const val ASSET_VERSION = "runtime-version.txt"
         private val HOME_EXCLUDED = setOf("workspace", "storage", "disks", ".cache")
         private const val HOME_MARKER = ".oc-home-migrated"
+        private const val MODE_MARKER = ".modes-v1"
 
         /** ~900 MiB of extracted files for a ~233 MiB archive, plus headroom. */
         private const val SPACE_MULTIPLIER = 6L

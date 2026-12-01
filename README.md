@@ -195,18 +195,37 @@ Kotlin → `d8`（R8 的 dexer）打包 Kotlin 标准库、`commons-compress`、
 
 ### 4. 发布
 
-发布脚本只上传**正式包**（`opencode-mobile-release.apk`）与 `SHA256SUMS`，不会把
-可调试的支持包一起传上去（官网会优先选择非 `debug` 的 APK）：
+发布由 `.github/workflows/release.yml` 完成。推送 `main` 后，工作流先读取
+`version.properties`：若 `v<versionName>` 还不存在，就在 arm64 runner 上重建运行时、
+构建签名 APK 并创建 Release；版本号没变时只跑一个几秒的检查，不会重复构建。
+
+所以发版只需要：
 
 ```bash
-# 先改 version.properties，提交并推送
-git tag --list | tail            # 确认新版本号未被占用
+# 1. 改 version.properties（versionCode 必须递增）并更新 CHANGELOG
+# 2. 提交并推送
+git add -A
+git commit -m "Release 0.1.2"
+git push origin main
+```
+
+也可以在 Actions → Release → Run workflow 手动触发；勾选 `dry_run` 只构建校验、
+不创建 Release。仓库需要配置 secret `SIGNING_KEYSTORE_B64`（`signing/debug.keystore`
+的 base64），密钥指纹不匹配时构建会直接失败。
+
+发布只上传**正式包**（`opencode-mobile-release.apk`）与 `SHA256SUMS`，不会把可调试的
+支持包一起传上去（官网会优先选择非 `debug` 的 APK）。
+
+本地仍可用 `scripts/release.sh` 直接发布（需要 `gh` 登录与
+`signing/debug.keystore`）：
+
+```bash
 ./scripts/release.sh --dry-run   # 全量构建 + 校验和，不发布
 ./scripts/release.sh --yes       # 创建 tag 与 GitHub Release
 ```
 
-`--yes` 需要本机已安装并登录 `gh`，并存在 `signing/debug.keystore`；脚本会拒绝
-脏工作区、非 `main` 分支、已存在的 tag 和带 debuggable 标记的 APK。
+脚本会拒绝脏工作区、非 `main` 分支、已存在的 tag 和带 debuggable 标记的 APK。
+同一版本不要同时用本地脚本和 Release 工作流发布。
 
 ## 首次启动
 

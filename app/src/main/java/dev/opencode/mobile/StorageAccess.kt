@@ -27,7 +27,10 @@ object StorageAccess {
 
     /** The primary shared volume, or null when it is not mounted or readable. */
     @Suppress("DEPRECATION")
-    fun sharedStorage(): File? {
+    fun sharedStorage(context: Context): File? {
+        // Without the permission the directory may still be listed, but reads
+        // fail; mounting it would only show an empty or broken /sdcard.
+        if (!hasPermission(context)) return null
         val dir = Environment.getExternalStorageDirectory() ?: return null
         if (Environment.getExternalStorageState(dir) != Environment.MEDIA_MOUNTED) return null
         return dir.takeIf { it.canRead() }

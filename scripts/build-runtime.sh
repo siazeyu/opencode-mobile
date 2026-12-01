@@ -332,7 +332,8 @@ if ! git -C "$WORKSPACE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 fi
 
 # Shared storage is bind-mounted at /root/storage when the user granted the
-# permission; expose it under the Android paths tools expect.
+# permission; expose it under the Android paths tools expect. The app only
+# creates that mount point when the bind is real, so its presence is enough.
 if [ -d /root/storage ]; then
   ln -sfn /root/storage /sdcard
   mkdir -p /storage/emulated

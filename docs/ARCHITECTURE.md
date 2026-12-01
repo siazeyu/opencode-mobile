@@ -158,8 +158,9 @@ targetSdk 固定 28，因此 Android 10+ 上仍走**旧版存储模型**：只�
 1. `MainActivity` 判断 `StorageAccess.hasPermission()`；
 2. 未授权且没问过 → 弹说明框 → `requestPermissions(...)`；
    用户拒绝 → 弹「去设置」，或「继续使用」（无 `/sdcard`）；
-3. `ProotLauncher.command()` 里若 `StorageAccess.sharedStorage()` 非空，
-   追加 `-b /storage/emulated/0:/root/storage`；
+3. `ProotLauncher.command()` 里若 `StorageAccess.sharedStorage(context)` 非空，
+   追加 `-b /storage/emulated/0:/root/storage`，并创建 `files/home/storage` 挂载点；
+   未授权时不创建该目录，避免 guest 里出现一个空的 `/sdcard`；
 4. guest 入口 `oc-runtime` 检测到 `/root/storage` 后建软链：
    `/sdcard` → `/root/storage`、`/storage/emulated/0` → `/root/storage`；
 5. `onResume` 比较 `storageExpected()` 与 `prefs.storageMounted`，权限中途变化时
