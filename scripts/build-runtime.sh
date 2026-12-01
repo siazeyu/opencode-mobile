@@ -322,6 +322,15 @@ export OPENCODE_DIRECTORY="$WORKSPACE"
 
 mkdir -p "$WORKSPACE" /root/.config/opencode /root/.local/share/opencode /root/.cache
 
+# OpenChamber's settings/walkthrough routes run `git rev-parse --show-toplevel`
+# in the workspace. A fresh mobile workspace is not a repository, and that
+# failure surfaces in the UI as a stuck settings page. Initialise it once;
+# projects cloned into subdirectories keep their own repository root.
+if ! git -C "$WORKSPACE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git init -q "$WORKSPACE" >/dev/null 2>&1 || \
+    echo "warning: could not initialise $WORKSPACE as a git repository" >&2
+fi
+
 # Shared storage is bind-mounted at /root/storage when the user granted the
 # permission; expose it under the Android paths tools expect.
 if [ -d /root/storage ]; then

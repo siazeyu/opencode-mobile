@@ -19,9 +19,10 @@ if [ -n "$not_exec" ]; then
 fi
 echo "  ok"
 
-echo "== site JavaScript"
+echo "== JavaScript"
 if command -v node >/dev/null 2>&1; then
   node --check docs/assets/site.js
+  node --check app/src/main/assets/speech-shim.js
 else
   echo "  node not installed, skipping"
 fi

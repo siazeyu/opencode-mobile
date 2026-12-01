@@ -35,6 +35,10 @@
   不再因一次网络抖动直接失败。
 - `jniLibs/arm64-v8a/*.so` 纳入版本控制，Release 工作流可在干净 checkout 上直接
   构建 APK，不再依赖本地预先运行 `fetch-proot.sh`。
+- 运行时首次启动会把内置工作区初始化为 Git 仓库；设置页与 walkthrough 不再因
+  `git rev-parse --show-toplevel` 在无仓库目录失败而卡住。
+- WebView 缺失 Web Speech API 时注入兼容层，由 Android 原生语音识别与
+  TextToSpeech 提供语音输入和朗读；麦克风仍走现有的按需权限申请。
 
 ### 新增
 

@@ -28,6 +28,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -41,10 +42,13 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 /**
  * Hosts the OpenChamber web UI.
@@ -66,6 +70,7 @@ class MainActivity : Activity() {
 
     private val prefs by lazy { Prefs(this) }
     private val mounts by lazy { MountStore(this) }
+    private val speechBridge by lazy { SpeechBridge(this) { webView } }
 
     @Volatile
     private var loaded = false
@@ -85,6 +90,8 @@ class MainActivity : Activity() {
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPermissionRequest: PermissionRequest? = null
+    private var pendingSpeechId: String? = null
+    private var pendingSpeechLang: String? = null
 
     @Volatile
     private var runtimeStarted = false
@@ -204,15 +211,28 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         if (requestCode == REQUEST_MIC) {
-            val request = pendingPermissionRequest
-            pendingPermissionRequest = null
             val granted = grantResults.isNotEmpty() &&
                 grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            val request = pendingPermissionRequest
+            pendingPermissionRequest = null
             if (request != null) {
                 if (granted) {
                     request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                 } else {
                     request.deny()
+                }
+            }
+            // The native speech bridge asks for the same permission the first
+            // time dictation starts, so it can continue once the user answers.
+            val speechId = pendingSpeechId
+            val speechLang = pendingSpeechLang
+            pendingSpeechId = null
+            pendingSpeechLang = null
+            if (speechId != null) {
+                if (granted) {
+                    speechBridge.beginRecognition(speechId, speechLang ?: "en-US")
+                } else {
+                    speechBridge.onMicPermissionDenied(speechId)
                 }
             }
             return
@@ -274,12 +294,32 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        speechBridge.destroy()
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         pendingPermissionRequest?.deny()
         pendingPermissionRequest = null
+        pendingSpeechId = null
+        pendingSpeechLang = null
         RuntimeState.removeListener(stateListener)
         super.onDestroy()
+    }
+
+    /**
+     * SpeechRecognizer needs RECORD_AUDIO even though dictation never calls
+     * getUserMedia(). The bridge calls this the first time the user taps the
+     * microphone; the permission result continues in onRequestPermissionsResult.
+     */
+    fun requestMicrophoneForSpeech(id: String, lang: String) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            speechBridge.beginRecognition(id, lang)
+            return
+        }
+        pendingSpeechId = id
+        pendingSpeechLang = lang
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
     }
 
     @Suppress("DEPRECATION")
@@ -733,6 +773,11 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
 
+        // The system WebView does not reliably expose the Web Speech API on
+        // Android. The injected JS layer uses this bridge for dictation and
+        // reading messages aloud.
+        webView.addJavascriptInterface(speechBridge, "OpenCodeMobileSpeech")
+
         // Downloads triggered by the web UI otherwise do nothing in a WebView.
         // DownloadManager gets the loopback session cookie so authenticated
         // file routes keep working.
@@ -745,6 +790,25 @@ class MainActivity : Activity() {
         webView.setBackgroundColor(Color.BLACK)
 
         webView.webViewClient = object : WebViewClient() {
+            /**
+             * Inject the speech shim into the app shell before its scripts run.
+             * evaluateJavascript() in onPageStarted is too early: it can still
+             * execute in the previous document, after React has already checked
+             * whether Web Speech is supported.
+             */
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                if (view !== webView || !request.isForMainFrame || request.method != "GET") {
+                    return null
+                }
+                val base = currentUrl ?: return null
+                val url = request.url.toString()
+                if (url != base && url != "$base/") return null
+                return injectSpeechShim(url, request.requestHeaders)
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest
@@ -788,12 +852,14 @@ class MainActivity : Activity() {
             override fun onPageCommitVisible(view: WebView, url: String?) {
                 pageShown = true
                 overlay.visibility = View.GONE
+                injectSpeechShimFallback(view)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 pageShown = true
                 loadRetries = 0
                 overlay.visibility = View.GONE
+                injectSpeechShimFallback(view)
                 watchForBlankPage(view, url)
             }
 
@@ -874,6 +940,108 @@ class MainActivity : Activity() {
                     false
                 }
             }
+        }
+    }
+
+    private fun insertAfterFirst(text: String, pattern: Regex, insertion: String): String {
+        val match = pattern.find(text) ?: return text
+        val end = match.range.last + 1
+        return text.substring(0, end) + insertion + text.substring(end)
+    }
+
+    /** Reads the injected shim once; it is small and must stay identical everywhere. */
+    private fun speechShim(): String? = runCatching {
+        assets.open("speech-shim.js").use { it.readBytes() }.toString(StandardCharsets.UTF_8)
+    }.getOrNull()
+
+    /** Second chance for pages where the main-document interception was skipped. */
+    private fun injectSpeechShimFallback(view: WebView) {
+        if (view !== webView) return
+        val script = speechShim() ?: return
+        view.evaluateJavascript(script, null)
+    }
+
+    /**
+     * Serves the shell ourselves only to add <script> before its own scripts.
+     * The request keeps the loopback session cookie; all other resources are
+     * fetched by the WebView as usual.
+     */
+    private fun injectSpeechShim(
+        url: String,
+        headers: Map<String, String>
+    ): WebResourceResponse? {
+        val script = speechShim() ?: return null
+        val connection = URL(url).openConnection() as HttpURLConnection
+        return try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 5_000
+            connection.readTimeout = 10_000
+            connection.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+            // Read the raw body so the injected bytes are valid UTF-8 HTML.
+            connection.setRequestProperty("Accept-Encoding", "identity")
+            headers.forEach { (key, value) ->
+                if (key.equals("User-Agent", ignoreCase = true) ||
+                    key.equals("Accept-Language", ignoreCase = true)
+                ) {
+                    connection.setRequestProperty(key, value)
+                }
+            }
+            CookieManager.getInstance().getCookie(url)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { connection.setRequestProperty("Cookie", it) }
+
+            val code = connection.responseCode
+            if (code !in 200..299) return null
+
+            val fields = connection.headerFields
+            // A Set-Cookie on the shell would be lost by returning our own
+            // response; let the WebView perform this request itself and inject
+            // from onPageFinished instead.
+            if (fields.keys.any { it?.equals("Set-Cookie", ignoreCase = true) == true }) {
+                return null
+            }
+            val encoding = fields.entries.firstOrNull {
+                it.key?.equals("Content-Encoding", ignoreCase = true) == true
+            }?.value?.firstOrNull()
+            if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+                // The server compressed the body; let the WebView decode it and
+                // rely on the page-finished fallback for the shim.
+                return null
+            }
+
+            val body = connection.inputStream.use { it.readBytes() }
+            if (body.size >= 2 && body[0] == 0x1f.toByte() && body[1] == 0x8b.toByte()) return null
+
+            val html = body.toString(StandardCharsets.UTF_8)
+            val tag = "<script>$script</script>"
+            val injected = when {
+                SPEECH_HEAD_TAG.containsMatchIn(html) ->
+                    insertAfterFirst(html, SPEECH_HEAD_TAG, tag)
+                SPEECH_HTML_TAG.containsMatchIn(html) ->
+                    insertAfterFirst(html, SPEECH_HTML_TAG, "<head>$tag</head>")
+                else -> tag + html
+            }
+
+            val responseHeaders = mutableMapOf<String, String>()
+            fields.forEach { (name, values) ->
+                if (name == null || values.isNullOrEmpty()) return@forEach
+                val lower = name.lowercase(Locale.ROOT)
+                if (lower in DROPPED_RESPONSE_HEADERS) return@forEach
+                responseHeaders[name] = values.joinToString(", ")
+            }
+            WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                code,
+                connection.responseMessage ?: "OK",
+                responseHeaders,
+                ByteArrayInputStream(injected.toByteArray(StandardCharsets.UTF_8))
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "could not inject speech shim; voice features may be unavailable", e)
+            null
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -1010,5 +1178,17 @@ class MainActivity : Activity() {
         private const val MAX_LOGIN_RETRIES = 3
         private const val RECOVERY_COOLDOWN_MS = 60_000L
         private const val TAG = "OpenCodeMobile"
+        private val SPEECH_HEAD_TAG = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
+        private val SPEECH_HTML_TAG = Regex("<html[^>]*>", RegexOption.IGNORE_CASE)
+
+        /** The body is re-encoded, so transfer length and encoding no longer apply. */
+        private val DROPPED_RESPONSE_HEADERS = setOf(
+            "content-encoding",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "set-cookie"
+        )
     }
 }
