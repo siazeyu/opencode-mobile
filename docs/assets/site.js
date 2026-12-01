@@ -109,6 +109,11 @@
           el.textContent = size;
         });
       }
+      if (apk && Number.isFinite(apk.size) && apk.size > 0) {
+        document.querySelectorAll("[data-apk-size-mb]").forEach((el) => {
+          el.textContent = String(Math.round(apk.size / 1_000_000));
+        });
+      }
     } catch (_) {
       /* Keep the static numbers. */
     }
