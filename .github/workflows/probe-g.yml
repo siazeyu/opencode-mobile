@@ -1,0 +1,23 @@
+name: Probe G
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "noop"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  g:
+    runs-on: ubuntu-latest
+    steps:
+      - name: conditional
+        if: ${{ !inputs.dry_run }}
+        run: echo g
