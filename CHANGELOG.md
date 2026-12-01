@@ -3,7 +3,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.1.1] - 2026-12-01
 
 ### 安全
 
@@ -15,6 +15,8 @@
 - 解压器拒绝解析后落在 rootfs 之外的软链接，并通过真实路径校验硬链接与写入父目录，
   防止“先放软链接、再借它写到根目录外”。
 - 打包脚本在签名密钥缺失时默认失败，必须显式 `ALLOW_NEW_KEY=1` 才生成新密钥。
+- 打包时会校验密钥证书的 SHA-256 必须与已发布证书一致，密钥被误换或从错误备份
+  恢复会直接失败，而不是产出一个所有老用户都无法覆盖安装的 APK。
 
 ### 修复
 
@@ -27,6 +29,10 @@
 - 旧 rootfs 无法删除时现在会让安装失败并给出原因，而不是在残留文件上继续解压。
 - 内置运行时版本标记缺失时直接报错，不再把空版本当成“已就绪”。
 - 官网最新 release 有多个 APK 时优先选择非 `debug` 的正式包。
+- `check-runtime.sh` 通过 `$ORIGIN`/RPATH 解析原生插件的依赖，不再把 sherpa 的
+  `.node` 误报为缺库。
+- apt 对快照镜像的瞬时 503 整步重试（`Acquire::Retries` + 最多 5 次），运行时构建
+  不再因一次网络抖动直接失败。
 
 ### 新增
 
@@ -57,7 +63,7 @@
 
 - APK 产物统一为 `build/opencode-mobile-release.apk` / `build/opencode-mobile-debug.apk`。
 - 移除没有 `gradlew` 的孤立 wrapper 配置；命令行构建以 `scripts/build-apk.sh` 为准。
-- 官网与 README 的体积、空间与单位统一（245 MB APK / 943 MB 解压后 / 预留 1.5 GB）。
+- 官网与 README 的体积、空间与单位统一，并以实际构建产物为准，不再手写固定数字。
 - 官网次要文字颜色提升到 WCAG AA 对比度，并声明 `color-scheme: dark`。
 
 ## [0.1.0] - 2026-12-01

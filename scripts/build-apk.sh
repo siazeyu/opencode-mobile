@@ -254,6 +254,7 @@ zipalign -f -p 4 "$BUILD/pkg/app-unsigned.apk" "$BUILD/pkg/app-aligned.apk"
 # Keep the key outside build/ so `rm -rf build` cannot rotate it.
 SIGNING_DIR="$PROJECT_DIR/signing"
 KEYSTORE="$SIGNING_DIR/debug.keystore"
+KEY_GENERATED=0
 mkdir -p "$SIGNING_DIR"
 if [ ! -f "$KEYSTORE" ] && [ -f "$BUILD/debug.keystore" ]; then
   log "adopt existing signing key from $BUILD/debug.keystore"
@@ -277,7 +278,34 @@ MSG
   keytool -genkeypair -v -keystore "$KEYSTORE" -storepass android -keypass android \
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+  KEY_GENERATED=1
 fi
+
+# Android only accepts an update signed by the certificate that signed the
+# installed APK. Check it here, not just "a keystore exists": a wrong backup or
+# a stray ALLOW_NEW_KEY run would otherwise produce a valid APK that every
+# existing user is unable to install without wiping their data.
+EXPECTED_SIGNER_SHA256="2f31a74eec949c2141d1d2a1b4c17c054a29b1a62b71ba54d0a6f5abdc49f89a"
+ACTUAL_SIGNER_SHA256="$(keytool -list -v -keystore "$KEYSTORE" -storepass android \
+  -alias androiddebugkey 2>/dev/null \
+  | sed -n 's/^[[:space:]]*SHA256: //p' | head -1 \
+  | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+if [ "$KEY_GENERATED" -eq 0 ] && [ "$ACTUAL_SIGNER_SHA256" != "$EXPECTED_SIGNER_SHA256" ]; then
+  cat >&2 <<MSG
+ERROR: the signing key does not match the published certificate.
+
+  expected: $EXPECTED_SIGNER_SHA256
+  actual:   ${ACTUAL_SIGNER_SHA256:-<unreadable>}
+
+Publishing with this key would make Android reject the update; the only way
+forward would be uninstall + reinstall, which deletes the runtime, workspace
+and guest home. Restore the key that signed the previous release. If this is a
+deliberate new install line, update EXPECTED_SIGNER_SHA256 and accept that
+existing installs cannot be updated.
+MSG
+  exit 1
+fi
+[ "$KEY_GENERATED" -eq 0 ] && log "signing key ok: $ACTUAL_SIGNER_SHA256"
 
 log "apksigner"
 mkdir -p "$(dirname "$OUT")"
@@ -288,6 +316,11 @@ apksigner sign \
   --out "$OUT" "$BUILD/pkg/app-aligned.apk"
 
 log "verify"
+if [ "$KEY_GENERATED" -eq 0 ] && ! apksigner verify --print-certs "$OUT" 2>/dev/null \
+    | grep -q "SHA-256 digest: $EXPECTED_SIGNER_SHA256"; then
+  echo "ERROR: $OUT is not signed by the expected certificate" >&2
+  exit 1
+fi
 # commons-compress >= 1.26 links against commons-io, which is not bundled on
 # Android: the app would die with "Failed resolution of
 # Lorg/apache/commons/io/input/CountingInputStream". Keep 1.25.0 and fail fast

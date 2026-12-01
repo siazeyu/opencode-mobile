@@ -92,7 +92,7 @@
 
 ### 0. 依赖
 
-运行时构建机需要 **linux/arm64 的 Ubuntu 24.04**，以及 `curl xz-utils npm apt dpkg binutils lsb-release`（`ldconfig`、`readelf`）。
+运行时构建机需要 **linux/arm64 的 Ubuntu 24.04**，以及 `curl xz-utils npm apt dpkg binutils`（`ldconfig`、`readelf`、`strip` 分别由 glibc 与 binutils 提供）。
 打 APK 需要 JDK 17+ 与：
 
 ```bash
