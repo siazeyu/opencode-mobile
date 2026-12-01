@@ -112,14 +112,32 @@ apt_guest() {
     -o APT::Install-Recommends=false \
     -o APT::Get::List-Cleanup=0 \
     -o Debug::NoLocking=1 \
+    -o Acquire::Retries=5 \
+    -o Acquire::http::Timeout=60 \
+    -o Acquire::https::Timeout=60 \
     "$@"
+}
+
+# snapshot.ubuntu.com can return transient 503s; retry the whole apt step,
+# which then reuses whatever was already fetched into the cache.
+retry() {
+  local attempt=1
+  until "$@"; do
+    if [ "$attempt" -ge 5 ]; then
+      echo "retry: giving up after $attempt attempts: $*" >&2
+      return 1
+    fi
+    echo "retry $attempt: $*" >&2
+    sleep 5
+    attempt=$((attempt + 1))
+  done
 }
 
 mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/dev/pts" "$ROOTFS/sys"
 cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf" 2>/dev/null || true
 
-apt_guest update -qq
-apt_guest install -y -qq --download-only --no-install-recommends \
+retry apt_guest update -qq
+retry apt_guest install -y -qq --download-only --no-install-recommends \
   ca-certificates curl git openssh-client \
   python3 python3-venv make \
   less nano procps psmisc file \
