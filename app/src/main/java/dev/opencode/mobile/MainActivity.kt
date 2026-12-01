@@ -82,6 +82,7 @@ class MainActivity : Activity() {
     @Volatile
     private var pageStale = false
 
+    @Volatile
     private var currentUrl: String? = null
     private var loadRetries = 0
     private var loginRetries = 0
