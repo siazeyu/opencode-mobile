@@ -6,6 +6,9 @@
 > 这是一个独立实现：只用上游开源组件（Ubuntu Base、Node.js、OpenCode、OpenChamber、proot），
 > 不包含任何第三方应用的私有代码、资源或语言包。
 
+**官网**：<https://siazeyu.github.io/opencode-mobile/> ｜
+**下载 APK**：<https://github.com/siazeyu/opencode-mobile/releases/latest>
+
 ---
 
 ## 它是什么

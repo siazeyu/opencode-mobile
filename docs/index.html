@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN" class="no-js">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenCode Mobile — 把 AI 编码代理装进口袋</title>
+  <meta name="description" content="OpenCode Mobile 把 OpenCode、OpenChamber 与完整的 Ubuntu 运行时打包进一个 Android APK。内置 Node.js 24，首次启动离线解压，无需服务器。">
+  <link rel="canonical" href="https://siazeyu.github.io/opencode-mobile/">
+  <meta name="theme-color" content="#050607">
+
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="OpenCode Mobile">
+  <meta property="og:title" content="OpenCode Mobile — 把 AI 编码代理装进口袋">
+  <meta property="og:description" content="一个 APK，内置 Ubuntu 24.04、Node.js 24、OpenCode 与 OpenChamber。首次启动离线解压，数据留在本机。">
+  <meta property="og:url" content="https://siazeyu.github.io/opencode-mobile/">
+  <meta property="og:image" content="https://opengraph.githubassets.com/1/siazeyu/opencode-mobile">
+  <meta name="twitter:card" content="summary_large_image">
+
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>document.documentElement.classList.remove('no-js');document.documentElement.classList.add('js');</script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="OpenCode Mobile 首页">
+        <svg class="brand-mark" viewBox="0 0 108 108" aria-hidden="true">
+          <rect width="108" height="108" rx="24" fill="#070a08"/>
+          <rect x="1.5" y="1.5" width="105" height="105" rx="22.5" fill="none" stroke="rgba(74,222,128,.35)"/>
+          <path d="M38 40 L52 54 L38 68" fill="none" stroke="#4ADE80" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M58 68 L72 68" fill="none" stroke="#E5E7EB" stroke-width="7" stroke-linecap="round"/>
+        </svg>
+        <span>OpenCode <em>Mobile</em></span>
+      </a>
+
+      <nav class="nav" id="nav" aria-label="主导航">
+        <a href="#features">功能</a>
+        <a href="#architecture">架构</a>
+        <a href="#install">安装</a>
+        <a href="#faq">常见问题</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="github-link" href="https://github.com/siazeyu/opencode-mobile" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.1.68-.22.68-.49v-1.9c-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.86.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.3 9.3 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9v2.82c0 .27.18.6.69.49A10.25 10.25 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z" fill="currentColor"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn btn-small btn-primary" href="https://github.com/siazeyu/opencode-mobile/releases/latest" target="_blank" rel="noopener noreferrer">下载 APK</a>
+        <button class="nav-toggle" type="button" aria-label="打开导航" aria-expanded="false" aria-controls="nav">
+          <span></span><span></span><span></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy reveal">
+          <div class="badges">
+            <span class="badge"><span class="badge-dot"></span>v0.1.0</span>
+            <span class="badge">Android · arm64</span>
+            <span class="badge">离线运行时</span>
+          </div>
+
+          <h1>把 AI 编码代理<br><span class="accent">装进口袋。</span></h1>
+
+          <p class="lead">
+            OpenCode Mobile 把 <strong>OpenCode</strong>、<strong>OpenChamber</strong>
+            与完整的 Ubuntu 运行时打包进一个 Android APK。没有远程服务器，没有首次联网下载，
+            打开就是一台能跑 <code>git</code>、<code>python3</code> 和 AI agent 的 Linux 开发机。
+          </p>
+
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/siazeyu/opencode-mobile/releases/latest" target="_blank" rel="noopener noreferrer">
+              下载 APK
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5M5 21h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/siazeyu/opencode-mobile" target="_blank" rel="noopener noreferrer">查看源码</a>
+          </div>
+
+          <p class="hero-meta">Android 8.0+ · 234 MB APK · MIT License</p>
+        </div>
+
+        <div class="hero-visual reveal">
+          <div class="glow glow-green"></div>
+          <div class="glow glow-blue"></div>
+
+          <div class="phone" aria-hidden="true">
+            <div class="phone-notch"></div>
+            <div class="phone-screen">
+              <div class="phone-status">
+                <span>OpenCode Mobile</span>
+                <span class="phone-ready"><span class="status-dot"></span>READY</span>
+              </div>
+
+              <div class="term">
+                <div class="term-bar">
+                  <span class="term-dot red"></span>
+                  <span class="term-dot yellow"></span>
+                  <span class="term-dot green"></span>
+                  <span class="term-title">workspace — opencode</span>
+                </div>
+                <div class="term-body">
+                  <p><span class="prompt">$</span> opencode</p>
+                  <p class="dim">OpenCode 2.4.3 · linux-arm64</p>
+                  <p><span class="prompt">›</span> 给这个项目加一个深色模式</p>
+                  <p class="ok">✓ 读取 themes.xml</p>
+                  <p class="ok">✓ 修改 3 个文件</p>
+                  <p class="ok">✓ 运行 ./scripts/build-apk.sh</p>
+                  <p class="dim">done in 2.4s</p>
+                  <p><span class="prompt">$</span> <span class="cursor">▍</span></p>
+                </div>
+              </div>
+
+              <div class="phone-fab">≡</div>
+              <div class="phone-foot">
+                <span>127.0.0.1:38471</span>
+                <span class="lock">●</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="stats" aria-label="项目数据">
+      <div class="container stats-grid">
+        <div class="stat"><strong>234<span>MB</span></strong><span>APK 体积</span></div>
+        <div class="stat"><strong>943<span>MB</span></strong><span>解压后运行时</span></div>
+        <div class="stat"><strong>1–3<span>min</span></strong><span>首次启动</span></div>
+        <div class="stat"><strong>0</strong><span>运行时联网下载</span></div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">FEATURES</span>
+          <h2>不是一个远程壳，<br>而是完整的 Linux 开发环境。</h2>
+          <p>WebView 只是窗口。真正的会话、终端、文件与 agent 都跑在手机内部的 Ubuntu 里。</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card reveal">
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 8-9-5-9 5v8l9 5 9-5V8Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m3.3 7.3 8.7 4.7 8.7-4.7M12 22V12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+            </div>
+            <h3>一个 APK，整套运行时</h3>
+            <p>Ubuntu 24.04、Node.js 24、OpenCode 2.4.3、OpenChamber 2.8.2 全部内置。首次启动只做本地解压，不下载任何东西。</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 7 5 5-5 5M12 17h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <h3>真终端，不是截图</h3>
+            <p>内置 xterm + node-pty，agent 可以在 guest 里直接调用 bash、git、python3、ripgrep 和 make。</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9 12 2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <h3>数据留在本机</h3>
+            <p>会话、凭据、工作区都在应用私有目录。Web UI 只监听 <code>127.0.0.1</code>，使用随机端口与每次安装随机生成的密码。</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3V7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+            </div>
+            <h3>手机存储直接读写</h3>
+            <p>授权后 <code>/sdcard</code> 会挂进运行环境；任意文件夹也可以映射到 <code>/root/disks/&lt;名称&gt;</code>，重启运行时生效。</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M11 18h2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+            </div>
+            <h3>为手机重做的交互</h3>
+            <p>可拖动悬浮球、磁盘映射、权限面板、日志查看与退出确认。输入法弹出时由 Web UI 自己处理，终端不再跳动。</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+            </div>
+            <h3>后台继续跑</h3>
+            <p>前台服务配合 CPU / Wi-Fi 锁，网络切换时自动刷新 DNS。息屏后，模型流式响应和 agent 循环继续工作。</p>
+          </article>
+        </div>
+
+        <ul class="mini-list reveal">
+          <li>渲染进程崩溃自动重建 WebView</li>
+          <li>覆盖安装保留会话与工作区</li>
+          <li>无遥测、无广告、无内购</li>
+          <li>输入法、旋转、分屏不再重载页面</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="architecture">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">ARCHITECTURE</span>
+          <h2>从 WebView 到 Ubuntu，<br>只隔一层 proot。</h2>
+          <p>Android 外壳保持“哑终端”，所有复杂性都在 guest 里。rootfs 可以随时重建，用户数据始终在它之外。</p>
+        </div>
+
+        <div class="arch reveal">
+          <div class="arch-layer">
+            <div class="arch-label">Android 外壳</div>
+            <div class="arch-nodes">
+              <span>WebView · 自动登录</span>
+              <span>前台服务 · START_STICKY</span>
+              <span>悬浮菜单 · 磁盘映射</span>
+            </div>
+          </div>
+
+          <div class="arch-arrow">
+            <span>HTTP / WebSocket · 仅 127.0.0.1</span>
+          </div>
+
+          <div class="arch-layer arch-guest">
+            <div class="arch-label">proot · Ubuntu 24.04</div>
+            <div class="arch-nodes">
+              <span class="node-accent">Node.js 24</span>
+              <span class="node-accent">OpenCode 2.4.3</span>
+              <span class="node-accent">OpenChamber 2.8.2</span>
+              <span>bash</span>
+              <span>git</span>
+              <span>python3</span>
+              <span>ripgrep</span>
+            </div>
+          </div>
+
+          <div class="arch-arrow">
+            <span>bind mount</span>
+          </div>
+
+          <div class="arch-layer">
+            <div class="arch-label">持久化数据</div>
+            <div class="arch-nodes">
+              <span><code>files/home</code> → <code>/root</code></span>
+              <span><code>files/workspace</code></span>
+              <span><code>/sdcard</code></span>
+              <span><code>/root/disks/*</code></span>
+            </div>
+          </div>
+        </div>
+
+        <p class="arch-note reveal">
+          guest 的 <code>/root</code> 不在 rootfs 里。升级 APK 只会重建运行时，不会删掉会话、凭据和 shell 历史。
+        </p>
+      </div>
+    </section>
+
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">GET STARTED</span>
+          <h2>三步，开始第一次会话。</h2>
+          <p>安装包约 234 MB。首次启动会解压内置运行时，之后每次启动只需几秒。</p>
+        </div>
+
+        <div class="install-grid">
+          <ol class="steps">
+            <li class="reveal">
+              <span class="step-num">01</span>
+              <div>
+                <h3>安装 APK</h3>
+                <p>允许「未知来源」后直接安装，或通过 ADB：</p>
+                <pre><code>adb install -r opencode-mobile-debug.apk</code></pre>
+              </div>
+            </li>
+            <li class="reveal">
+              <span class="step-num">02</span>
+              <div>
+                <h3>首次解压，完全离线</h3>
+                <p>解压约 943 MB 的 Ubuntu 运行时，通常需要 1–3 分钟。请预留约 1.2 GB 可用空间，期间屏幕保持常亮。</p>
+              </div>
+            </li>
+            <li class="reveal">
+              <span class="step-num">03</span>
+              <div>
+                <h3>打开工作区，开始编码</h3>
+                <p>WebView 会自动登录本机 OpenChamber。终端里已经可以使用：</p>
+                <pre><code>git --version
+rg --version
+python3 --version</code></pre>
+              </div>
+            </li>
+          </ol>
+
+          <aside class="requirements reveal">
+            <h3>运行要求</h3>
+            <ul>
+              <li><span>设备</span>arm64-v8a，Android 8.0+</li>
+              <li><span>空间</span>约 1.2 GB 可用</li>
+              <li><span>网络</span>调用模型时需要</li>
+              <li><span>权限</span>存储（可选）、电池优化白名单（推荐）</li>
+            </ul>
+            <div class="notice">
+              <strong>注意</strong>
+              <p>这是 debug 签名、<code>targetSdk 28</code> 的侧载构建，不能上架 Google Play。卸载会删除应用内全部数据，升级请使用覆盖安装。</p>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="faq">
+      <div class="container faq-grid">
+        <div class="section-head reveal">
+          <span class="eyebrow">FAQ</span>
+          <h2>你可能想知道。</h2>
+          <p>更多实现细节在 <a href="https://github.com/siazeyu/opencode-mobile/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">架构文档</a> 里。</p>
+        </div>
+
+        <div class="faq-list">
+          <details class="reveal">
+            <summary>需要一直联网吗？</summary>
+            <p>运行时本身完全离线：APK 内置了 Ubuntu、Node.js、OpenCode 和 OpenChamber，首次启动不下载任何东西。调用云端模型时仍然需要网络。</p>
+          </details>
+          <details class="reveal">
+            <summary>我的代码会被上传吗？</summary>
+            <p>项目文件在手机本地处理，Web UI 只监听回环地址。使用云端模型时，对话上下文会发送给你选择的模型服务商，这一点和桌面端 OpenCode 一致。</p>
+          </details>
+          <details class="reveal">
+            <summary>为什么 targetSdk 固定在 28？</summary>
+            <p>Android 10 起，<code>targetSdk ≥ 29</code> 的应用被 SELinux 禁止执行私有目录中的文件。proot 和 guest 运行时都依赖这一点，所以沿用 Termux 的方案。代价是无法上架 Google Play。</p>
+          </details>
+          <details class="reveal">
+            <summary>支持哪些手机？</summary>
+            <p>仅支持 arm64-v8a，Android 8.0（API 26）及以上。不支持 32 位设备和 x86 模拟器。</p>
+          </details>
+          <details class="reveal">
+            <summary>升级会丢数据吗？</summary>
+            <p>覆盖安装会保留 <code>files/home</code> 与 <code>files/workspace</code>，会话、凭据和工作区都不会丢。请保持同一签名，并且不要卸载后重装。</p>
+          </details>
+          <details class="reveal">
+            <summary>proot 启动失败怎么办？</summary>
+            <p>部分加固 ROM 会禁用 <code>ptrace</code>，这是 proot 的硬前提。可以先查看应用内日志，或在系统里关闭厂商的内核加固 / 应用沙箱后重试。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="cta-section">
+      <div class="container">
+        <div class="cta-box reveal">
+          <div>
+            <span class="eyebrow">READY WHEN YOU ARE</span>
+            <h2>下一段代码，<br>在手机上写。</h2>
+            <p>下载 v0.1.0，或者从源码构建你自己的运行时。</p>
+          </div>
+          <div class="cta-actions">
+            <a class="btn btn-primary" href="https://github.com/siazeyu/opencode-mobile/releases/latest" target="_blank" rel="noopener noreferrer">下载 APK</a>
+            <a class="btn btn-secondary" href="https://github.com/siazeyu/opencode-mobile#构建" target="_blank" rel="noopener noreferrer">阅读构建文档</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <svg class="brand-mark" viewBox="0 0 108 108" aria-hidden="true">
+            <rect width="108" height="108" rx="24" fill="#070a08"/>
+            <rect x="1.5" y="1.5" width="105" height="105" rx="22.5" fill="none" stroke="rgba(74,222,128,.35)"/>
+            <path d="M38 40 L52 54 L38 68" fill="none" stroke="#4ADE80" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M58 68 L72 68" fill="none" stroke="#E5E7EB" stroke-width="7" stroke-linecap="round"/>
+          </svg>
+          <span>OpenCode <em>Mobile</em></span>
+        </a>
+        <p>在 Android 上离线运行 AI 编码代理。<br>独立实现，使用上游开源组件。</p>
+      </div>
+
+      <div class="footer-col">
+        <h3>项目</h3>
+        <a href="https://github.com/siazeyu/opencode-mobile" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/siazeyu/opencode-mobile/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/siazeyu/opencode-mobile/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">架构文档</a>
+      </div>
+
+      <div class="footer-col">
+        <h3>文档</h3>
+        <a href="https://github.com/siazeyu/opencode-mobile/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a>
+        <a href="https://github.com/siazeyu/opencode-mobile/blob/main/NOTICE.md" target="_blank" rel="noopener noreferrer">第三方组件</a>
+        <a href="https://github.com/siazeyu/opencode-mobile/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </div>
+    </div>
+
+    <div class="container footer-bottom">
+      <p>© <span data-year>2026</span> OpenCode Mobile · MIT License</p>
+      <p>独立实现，与 Google、Ubuntu、Node.js、OpenCode、OpenChamber 无隶属关系。</p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js" defer></script>
+</body>
+</html>
