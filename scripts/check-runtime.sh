@@ -43,9 +43,33 @@ while IFS= read -r -d '' bin; do
   [ -L "$bin" ] && continue
   head -c 4 "$bin" | grep -q $'\x7fELF' || continue
   checked=$((checked + 1))
+  dir="$(dirname "$bin")"
+  # Besides the default system paths, the loader searches the object's own
+  # directory through RUNPATH/RPATH. npm native addons ship their .so files
+  # next to the .node (with $ORIGIN), so resolve both before declaring a
+  # library missing.
+  extra=("$dir")
+  while IFS= read -r rp; do
+    [ -n "$rp" ] || continue
+    IFS=':' read -r -a parts <<<"$rp"
+    for p in "${parts[@]}"; do
+      p="${p//\$\{ORIGIN\}/$dir}"
+      p="${p//\$ORIGIN/$dir}"
+      case "$p" in
+        "$ROOTFS"/*) extra+=("$p") ;;
+        /*)          extra+=("$ROOTFS$p") ;;
+        *)           extra+=("$dir/$p") ;;
+      esac
+    done
+  done < <(readelf -d "$bin" 2>/dev/null | sed -n 's/.*(\(RUNPATH\|RPATH\)).*\[\(.*\)\]/\2/p')
   while read -r lib; do
     [ -z "$lib" ] && continue
-    if ! find "$ROOTFS/lib" "$ROOTFS/usr/lib" -name "$lib" -print -quit | grep -q .; then
+    found=0
+    for d in "${extra[@]}"; do
+      if [ -n "$d" ] && [ -e "$d/$lib" ]; then found=1; break; fi
+    done
+    if [ "$found" -eq 0 ] &&
+       ! find "$ROOTFS/lib" "$ROOTFS/usr/lib" -name "$lib" -print -quit | grep -q .; then
       echo "  MISSING $lib  (needed by ${bin#$ROOTFS/})"
       missing=$((missing + 1))
     fi
