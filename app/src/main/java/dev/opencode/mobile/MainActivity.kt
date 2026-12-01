@@ -1,0 +1,874 @@
+package dev.opencode.mobile
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.PowerManager
+import android.provider.DocumentsContract
+import android.provider.Settings
+import android.util.Log
+import android.util.TypedValue
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Hosts the OpenChamber web UI.
+ *
+ * The WebView is deliberately kept "dumb": no layout or font-size rewriting.
+ * OpenChamber already handles the soft keyboard through visualViewport and CSS
+ * variables, so the terminal no longer oscillates between compact and full
+ * layouts when the IME opens in landscape.
+ */
+class MainActivity : Activity() {
+
+    private lateinit var webView: WebView
+    private lateinit var overlay: View
+    private lateinit var status: TextView
+    private lateinit var progress: ProgressBar
+    private lateinit var retry: Button
+    private lateinit var root: FrameLayout
+    private lateinit var floating: FloatingMenu
+
+    private val prefs by lazy { Prefs(this) }
+    private val mounts by lazy { MountStore(this) }
+
+    @Volatile
+    private var loaded = false
+
+    @Volatile
+    private var pageShown = false
+
+    /** Set when the runtime restarts, so READY reloads instead of leaving a dead page. */
+    @Volatile
+    private var pageStale = false
+
+    private var currentUrl: String? = null
+    private var loadRetries = 0
+    private var loginRetries = 0
+    private var lastRecoveryAt = 0L
+    private var awaitingStorage = false
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    @Volatile
+    private var runtimeStarted = false
+
+    private val stateListener: (RuntimeState.Phase, String) -> Unit = { phase, message ->
+        runOnUiThread { render(phase, message) }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        webView = findViewById(R.id.webView)
+        overlay = findViewById(R.id.overlay)
+        status = findViewById(R.id.status)
+        progress = findViewById(R.id.progress)
+        retry = findViewById(R.id.retry)
+        root = findViewById(R.id.root)
+
+        configureWebView()
+        floating = FloatingMenu(
+            this,
+            root,
+            listOf(
+                FloatingMenu.Action(getString(R.string.fab_mounts)) { showMounts() },
+                FloatingMenu.Action(getString(R.string.fab_permissions)) { showPermissions() },
+                FloatingMenu.Action(getString(R.string.fab_logs)) { showLogs() },
+                FloatingMenu.Action(getString(R.string.fab_reload)) { webView.reload() },
+                FloatingMenu.Action(getString(R.string.fab_restart)) { RuntimeService.restart(this) },
+                FloatingMenu.Action(getString(R.string.fab_exit)) { confirmExit() }
+            )
+        )
+
+        retry.setOnClickListener {
+            loaded = false
+            pageShown = false
+            pageStale = false
+            render(RuntimeState.Phase.INSTALLING, getString(R.string.status_preparing))
+            RuntimeService.restart(this)
+        }
+
+        RuntimeState.addListener(stateListener)
+        render(RuntimeState.phase, RuntimeState.message)
+
+        // Ask for shared storage before the guest starts, because the bind mount
+        // is decided when proot is launched.
+        if (shouldAskForStorage()) {
+            askForStorage()
+        } else {
+            startRuntime()
+        }
+    }
+
+    /**
+     * True on the first launch and once more after a plain denial. A permanent
+     * denial is respected: the runtime starts without /sdcard and the user can
+     * still grant it from the system settings (picked up in onResume).
+     */
+    private fun shouldAskForStorage(): Boolean {
+        if (StorageAccess.hasPermission(this)) return false
+        if (!prefs.storageAsked) return true
+        return shouldShowRequestPermissionRationale(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        // The user may have granted storage from the system settings and come
+        // back before the runtime was ever started.
+        if (!runtimeStarted) {
+            if (!awaitingStorage && !shouldAskForStorage()) startRuntime()
+            return
+        }
+
+        // The permission can be granted or revoked while the app sits in the
+        // background; remount /sdcard so the guest matches the system state.
+        // Only the permission itself counts: whether the volume is mounted at
+        // this instant can flap (media scan, boot) and would restart the whole
+        // runtime on every resume, which is exactly what makes the WebView
+        // flash black and lose its state.
+        if (StorageAccess.hasPermission(this) != prefs.storageMounted) {
+            prefs.storageMounted = StorageAccess.hasPermission(this)
+            RuntimeService.restart(this)
+        }
+    }
+
+    private fun storageExpected(): Boolean = StorageAccess.hasPermission(this)
+
+    private fun startRuntime() {
+        if (runtimeStarted) return
+        runtimeStarted = true
+        prefs.storageMounted = storageExpected()
+        RuntimeService.start(this)
+        askForBackground()
+    }
+
+    private fun askForStorage() {
+        awaitingStorage = true
+        prefs.storageAsked = true
+        AlertDialog.Builder(this)
+            .setTitle(R.string.storage_title)
+            .setMessage(R.string.storage_message)
+            .setPositiveButton(R.string.allow) { _, _ ->
+                requestPermissions(StorageAccess.permissions, REQUEST_STORAGE)
+            }
+            .setNegativeButton(R.string.later) { _, _ ->
+                awaitingStorage = false
+                startRuntime()
+            }
+            .setCancelable(false)
+            .show()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (requestCode != REQUEST_STORAGE) {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+            return
+        }
+        awaitingStorage = false
+        val granted = grantResults.isNotEmpty() &&
+            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        if (granted) {
+            startRuntime()
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.storage_denied_title)
+                .setMessage(R.string.storage_denied_message)
+                .setPositiveButton(R.string.open_settings) { _, _ -> openAppSettings() }
+                .setNegativeButton(R.string.continue_without) { _, _ -> startRuntime() }
+                .setCancelable(false)
+                .show()
+        }
+    }
+
+    /** Battery optimisation freezes background processes; ask for an exemption. */
+    private fun askForBackground() {
+        val power = getSystemService(PowerManager::class.java) ?: return
+        if (power.isIgnoringBatteryOptimizations(packageName)) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.battery_title)
+            .setMessage(R.string.battery_message)
+            .setPositiveButton(R.string.open_settings) { _, _ -> requestBatteryExemption() }
+            .setNegativeButton(R.string.later, null)
+            .show()
+    }
+
+    private fun requestBatteryExemption() {
+        val direct = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        val opened = runCatching { startActivity(direct) }.isSuccess
+        if (!opened) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+    }
+
+    private fun openAppSettings() {
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
+    }
+
+    override fun onDestroy() {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        RuntimeState.removeListener(stateListener)
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (floating.isOpen) {
+            floating.close()
+            return
+        }
+        if (webView.canGoBack()) {
+            webView.goBack()
+            return
+        }
+        confirmExit()
+    }
+
+    // ---- exit ----
+
+    private fun confirmExit() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.exit_title)
+            .setMessage(R.string.exit_message)
+            .setPositiveButton(R.string.exit_background) { _, _ -> finishAndRemoveTask() }
+            .setNegativeButton(R.string.exit_stop) { _, _ ->
+                RuntimeService.stop(this)
+                finishAndRemoveTask()
+            }
+            .setNeutralButton(R.string.cancel, null)
+            .show()
+    }
+
+    // ---- disk mapping ----
+
+    private fun showMounts() {
+        val list = mounts.all()
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(8))
+        }
+
+        if (list.isEmpty()) {
+            content.addView(hintText(getString(R.string.mounts_empty)))
+        }
+
+        var dialog: AlertDialog? = null
+        list.forEach { mount ->
+            content.addView(TextView(this).apply {
+                text = getString(R.string.mount_row, mount.name, mount.hostPath, mount.guestPath)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.WHITE)
+                setPadding(0, dp(10), 0, 0)
+            })
+            content.addView(TextView(this).apply {
+                text = getString(R.string.mount_remove)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.parseColor("#FF7B72"))
+                setPadding(0, dp(4), 0, dp(6))
+                setOnClickListener {
+                    mounts.remove(mount.name)
+                    dialog?.dismiss()
+                    showMounts()
+                    offerRuntimeRestart(R.string.mount_removed_hint)
+                }
+            })
+        }
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.mounts_title)
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton(R.string.mount_add) { _, _ -> pickMountFolder() }
+            .setNegativeButton(R.string.close, null)
+            .show()
+    }
+
+    private fun pickMountFolder() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+        val opened = runCatching { startActivityForResult(intent, REQUEST_MOUNT_TREE) }.isSuccess
+        if (!opened) toast(R.string.mount_no_picker)
+    }
+
+    /**
+     * SAF returns a tree URI; proot needs a real path. Primary storage maps to
+     * /storage/emulated/0, other volumes expose their UUID as /storage/<uuid>.
+     * With targetSdk 28 both are reachable through ordinary file paths once the
+     * storage permission is granted.
+     */
+    private fun treePath(uri: Uri): String? {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
+        val parts = docId.split(':', limit = 2)
+        val volume = parts[0]
+        val relative = parts.getOrElse(1) { "" }.trim('/')
+        val base = when (volume) {
+            "primary", "home" -> Environment.getExternalStorageDirectory().absolutePath
+            else -> "/storage/$volume"
+        }
+        val path = if (relative.isEmpty()) File(base) else File(base, relative)
+        return path.takeIf { it.isDirectory && it.canRead() }?.absolutePath
+    }
+
+    private fun askMountName(path: String) {
+        val suggested = (File(path).name.ifEmpty { "disk" })
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .take(32)
+            .ifEmpty { "disk" }
+
+        val input = EditText(this).apply {
+            setText(suggested)
+            setSelection(text.length)
+            setSingleLine()
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(input)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.mount_name_title)
+            .setMessage(getString(R.string.mount_name_message, path))
+            .setView(box)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val name = input.text.toString().trim()
+                when {
+                    !DiskMount.isValidName(name) -> toast(R.string.mount_name_invalid)
+                    mounts.all().any { it.name == name } -> toast(R.string.mount_name_taken)
+                    else -> {
+                        mounts.put(DiskMount(name, path))
+                        offerRuntimeRestart(R.string.mount_added_hint)
+                    }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun offerRuntimeRestart(messageRes: Int) {
+        AlertDialog.Builder(this)
+            .setMessage(messageRes)
+            .setPositiveButton(R.string.restart_now) { _, _ -> RuntimeService.restart(this) }
+            .setNegativeButton(R.string.later, null)
+            .show()
+    }
+
+    // ---- logs ----
+
+    /** Tail of proot / OpenChamber output, for support without adb. */
+    private fun showLogs() {
+        val file = File(filesDir, "logs/runtime.log")
+        val text = runCatching {
+            if (file.isFile) file.readText().takeLast(LOG_TAIL_CHARS) else ""
+        }.getOrDefault("")
+
+        val body = TextView(this).apply {
+            this.text = text.ifEmpty { getString(R.string.logs_empty) }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextIsSelectable(true)
+            setTypeface(android.graphics.Typeface.MONOSPACE)
+            setTextColor(Color.parseColor("#D0D0D0"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.logs_title)
+            .setView(ScrollView(this).apply { addView(body) })
+            .setPositiveButton(R.string.close, null)
+            .show()
+    }
+
+    // ---- permissions ----
+
+    private fun showPermissions() {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(8))
+        }
+
+        permissionRow(
+            content,
+            getString(R.string.permission_storage),
+            StorageAccess.hasPermission(this)
+        ) { requestPermissions(StorageAccess.permissions, REQUEST_STORAGE) }
+
+        val power = getSystemService(PowerManager::class.java)
+        permissionRow(
+            content,
+            getString(R.string.permission_battery),
+            power?.isIgnoringBatteryOptimizations(packageName) == true
+        ) { requestBatteryExemption() }
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            permissionRow(
+                content,
+                getString(R.string.permission_notifications),
+                checkSelfPermission("android.permission.POST_NOTIFICATIONS") ==
+                    PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(
+                    arrayOf("android.permission.POST_NOTIFICATIONS"),
+                    REQUEST_NOTIFICATIONS
+                )
+            }
+        }
+
+        content.addView(hintText(getString(R.string.permission_note)))
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.permissions_title)
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton(R.string.close, null)
+            .show()
+    }
+
+    private fun permissionRow(
+        parent: LinearLayout,
+        title: String,
+        granted: Boolean,
+        onGrant: () -> Unit
+    ) {
+        parent.addView(TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(12), 0, 0)
+        })
+        if (granted) {
+            parent.addView(TextView(this).apply {
+                text = getString(R.string.permission_granted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#7FD1A0"))
+                setPadding(0, dp(2), 0, 0)
+            })
+        } else {
+            parent.addView(TextView(this).apply {
+                text = getString(R.string.permission_grant)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.parseColor("#7BC6FF"))
+                setPadding(0, dp(4), 0, 0)
+                setOnClickListener { onGrant() }
+            })
+        }
+    }
+
+    private fun hintText(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextColor(Color.parseColor("#9E9E9E"))
+        setPadding(0, dp(12), 0, 0)
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun toast(message: Int) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun render(phase: RuntimeState.Phase, message: String) {
+        when (phase) {
+            RuntimeState.Phase.READY -> {
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val url = message.trimEnd('/').ifBlank { currentUrl ?: return }
+                when {
+                    !loaded -> {
+                        loaded = true
+                        connect(url)
+                    }
+                    // The runtime came back (permission change, crash, manual
+                    // restart): the page is still on screen but its socket is
+                    // gone, so reload it instead of leaving a dead view.
+                    pageStale || currentUrl != url -> {
+                        pageStale = false
+                        connect(url)
+                    }
+                    else -> overlay.visibility = View.GONE
+                }
+            }
+
+            RuntimeState.Phase.ERROR -> {
+                loaded = false
+                pageStale = false
+                showOverlay(showError = true)
+                status.text = message.ifBlank { getString(R.string.status_error) }
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+
+            else -> {
+                // The service reports INSTALLING/STARTING again on every
+                // restart. Covering a page that is already visible with this
+                // full-screen overlay is exactly the "black screen" users see,
+                // so only show it before the first paint.
+                pageStale = pageStale || pageShown
+                if (!pageShown) {
+                    showOverlay(showError = false)
+                    status.text = message.ifBlank { getString(R.string.status_preparing) }
+                }
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
+    private fun showOverlay(showError: Boolean) {
+        overlay.visibility = View.VISIBLE
+        progress.visibility = if (showError) View.GONE else View.VISIBLE
+        retry.visibility = if (showError) View.VISIBLE else View.GONE
+    }
+
+    /** Signs the WebView in against the loopback server, then loads the UI. */
+    private fun connect(baseUrl: String) {
+        val url = baseUrl.trimEnd('/')
+        currentUrl = url
+        val password = prefs.password
+
+        if (!pageShown) {
+            showOverlay(showError = false)
+            status.text = getString(R.string.status_starting)
+        }
+
+        Thread {
+            val cookies = runCatching { login(url, password) }.getOrElse { emptyList() }
+            runOnUiThread {
+                if (cookies.isEmpty()) {
+                    // A restarting server refuses the login for a moment. READY
+                    // is emitted when /health answers, but the auth route can
+                    // lag a few hundred milliseconds behind it.
+                    if (loginRetries < MAX_LOGIN_RETRIES) {
+                        loginRetries++
+                        webView.postDelayed({ connect(url) }, 800L * loginRetries)
+                    } else {
+                        loginRetries = 0
+                        render(RuntimeState.Phase.ERROR, getString(R.string.status_login_failed))
+                    }
+                    return@runOnUiThread
+                }
+                loginRetries = 0
+                // CookieManager must be touched on the UI thread.
+                val manager = CookieManager.getInstance()
+                cookies.forEach { manager.setCookie(url, it.substringBefore(';')) }
+                manager.flush()
+                webView.loadUrl("$url/")
+            }
+        }.start()
+    }
+
+    private fun login(baseUrl: String, password: String): List<String> {
+        val body = JSONObject()
+            .put("password", password)
+            .put("trustDevice", true)
+            .toString()
+
+        val connection = URL("$baseUrl/auth/session").openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(body.toByteArray()) }
+
+            if (connection.responseCode !in 200..299) {
+                throw IOException("login failed: HTTP ${connection.responseCode}")
+            }
+            return connection.headerFields
+                .filterKeys { it.equals("Set-Cookie", ignoreCase = true) }
+                .values
+                .flatten()
+                .filter { it.contains('=') }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            allowFileAccess = false
+            allowContentAccess = false
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            userAgentString = "$userAgentString OpenCodeMobile/${BuildConfig.VERSION_NAME}"
+        }
+
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+
+        // The page is dark; matching the native background removes the white
+        // flash between surface creation and the first frame.
+        webView.setBackgroundColor(Color.BLACK)
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest
+            ): Boolean {
+                val uri = request.url
+                val host = uri.host ?: return false
+                if (host == "127.0.0.1" || host == "localhost") return false
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
+                }
+                return true
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                Log.i(TAG, "page started: $url")
+                if (!pageShown) {
+                    showOverlay(showError = false)
+                    status.text = getString(R.string.status_starting)
+                }
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String?) {
+                pageShown = true
+                overlay.visibility = View.GONE
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                pageShown = true
+                loadRetries = 0
+                overlay.visibility = View.GONE
+                watchForBlankPage(view, url)
+            }
+
+            /**
+             * The renderer is a separate process and Android kills it under
+             * memory pressure; the view then stays black forever. Destroy it and
+             * build a fresh one instead of leaving the user with a dead screen.
+             */
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail
+            ): Boolean {
+                rebuildWebView()
+                return true // we handled it; do not let the app crash
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                if (!request.isForMainFrame) return
+                if (error.errorCode == -3) return // ERR_ABORTED: navigation replaced
+                if (loadRetries >= MAX_LOAD_RETRIES) return
+                val url = currentUrl ?: return
+                loadRetries++
+                view.postDelayed(
+                    { if (currentUrl == url) webView.loadUrl("$url/") },
+                    600L * loadRetries
+                )
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                progress.progress = newProgress
+            }
+
+            override fun onShowFileChooser(
+                view: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams
+            ): Boolean {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = callback
+                return try {
+                    startActivityForResult(params.createIntent(), FILE_PICKER_REQUEST)
+                    true
+                } catch (e: Exception) {
+                    filePathCallback = null
+                    false
+                }
+            }
+        }
+    }
+
+    /**
+     * Some links inside the UI navigate to a document that the app does not
+     * own (a bare API/download URL, a route the server answers with an empty
+     * shell). When that happens the WebView shows nothing but its black
+     * background and the user's only way out is the Back key. Detect it and
+     * take the same way out automatically.
+     */
+    private fun watchForBlankPage(view: WebView, url: String?) {
+        val target = url ?: return
+        val base = currentUrl ?: return
+        val isShell = target == base || target == "$base/"
+        // The shell has a 10 s splash fallback of its own, so look at it twice:
+        // once while it is still booting and once after the splash would have
+        // been removed.
+        val delays = if (isShell) longArrayOf(8_000L, 15_000L) else longArrayOf(4_000L, 13_000L)
+        delays.forEach { delay ->
+            view.postDelayed({ probePage(view, target, isShell) }, delay)
+        }
+    }
+
+    private fun probePage(view: WebView, url: String, isShell: Boolean) {
+        if (view !== webView) return
+        if (view.url != url) return // the user navigated again in the meantime
+        val script = "(function(){" +
+            "var r=document.getElementById('root');" +
+            "var s=document.getElementById('initial-loading');" +
+            "var b=document.body;" +
+            "var splash=!!s&&getComputedStyle(s).display!=='none'&&s.getBoundingClientRect().height>0;" +
+            "var media=document.querySelectorAll('img,video,canvas,iframe,embed,object').length;" +
+            "return JSON.stringify({root:r?r.childElementCount:-1,splash:splash?1:0," +
+            "text:(b&&b.innerText?b.innerText.trim().length:0),media:media});})()"
+
+        view.evaluateJavascript(script) { raw ->
+            val inner = runCatching { JSONTokener(raw).nextValue().toString() }.getOrNull()
+                ?: return@evaluateJavascript
+            val obj = runCatching { JSONObject(inner) }.getOrNull() ?: return@evaluateJavascript
+            val root = obj.optInt("root", -1)
+            val splash = obj.optInt("splash", 0) == 1
+            val text = obj.optInt("text", 0)
+            val media = obj.optInt("media", 0)
+            val blank = media == 0 && text < 200 &&
+                (root < 0 || (root == 0 && !splash))
+            Log.i(TAG, "probe $url root=$root splash=$splash text=$text media=$media blank=$blank")
+            if (!blank) return@evaluateJavascript
+
+            val now = System.currentTimeMillis()
+            if (now - lastRecoveryAt < RECOVERY_COOLDOWN_MS) return@evaluateJavascript
+            lastRecoveryAt = now
+            if (!isShell && view.canGoBack()) {
+                Log.w(TAG, "blank document at $url — stepping back")
+                view.goBack()
+            } else {
+                Log.w(TAG, "blank shell at $url — reloading once")
+                view.reload()
+            }
+        }
+    }
+
+    /**
+     * Replaces a WebView whose renderer was killed. The old view cannot be
+     * reused once onRenderProcessGone fires; without this the user is left
+     * staring at a black rectangle until the app is restarted.
+     */
+    private fun rebuildWebView() {
+        val parent = webView.parent as? ViewGroup ?: return
+        val index = parent.indexOfChild(webView)
+        parent.removeView(webView)
+        runCatching { webView.destroy() }
+
+        val fresh = WebView(this)
+        fresh.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        parent.addView(fresh, index)
+        webView = fresh
+
+        pageShown = false
+        pageStale = false
+        loaded = false
+        configureWebView()
+
+        val url = currentUrl ?: return
+        loaded = true
+        showOverlay(showError = false)
+        status.text = getString(R.string.status_starting)
+        connect(url)
+    }
+
+    @Deprecated("Activity#onActivityResult")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_MOUNT_TREE) {
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) return
+            val path = treePath(uri)
+            if (path == null) {
+                toast(R.string.mount_path_failed)
+                return
+            }
+            askMountName(path)
+            return
+        }
+
+        if (requestCode != FILE_PICKER_REQUEST) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val callback = filePathCallback ?: return
+        filePathCallback = null
+        val result = if (resultCode == RESULT_OK && data != null) {
+            WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+        } else {
+            null
+        }
+        callback.onReceiveValue(result)
+    }
+
+    companion object {
+        private const val FILE_PICKER_REQUEST = 1001
+        private const val REQUEST_STORAGE = 1002
+        private const val REQUEST_MOUNT_TREE = 1003
+        private const val REQUEST_NOTIFICATIONS = 1004
+        private const val LOG_TAIL_CHARS = 40_000
+        private const val MAX_LOAD_RETRIES = 5
+        private const val MAX_LOGIN_RETRIES = 3
+        private const val RECOVERY_COOLDOWN_MS = 60_000L
+        private const val TAG = "OpenCodeMobile"
+    }
+}

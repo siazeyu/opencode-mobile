@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Sanity-checks a built guest rootfs. Runs on the host: every ELF binary in the
+# guest must have all of its DT_NEEDED libraries present inside the rootfs, and
+# the entrypoint/config files the Android app relies on must exist.
+#
+# Usage: scripts/check-runtime.sh [rootfs-dir]
+set -euo pipefail
+
+ROOTFS="${1:-${BUILD_DIR:-/tmp/opencode/build}/rootfs}"
+[ -d "$ROOTFS" ] || { echo "no rootfs at $ROOTFS" >&2; exit 1; }
+
+fail=0
+note() { printf '  %-58s %s\n' "$1" "$2"; }
+
+echo "== required files"
+for f in usr/local/bin/oc-runtime \
+         usr/bin/bash usr/bin/git usr/bin/rg usr/bin/curl usr/bin/python3 \
+         etc/ssl/certs/ca-certificates.crt etc/ld.so.cache etc/passwd etc/group \
+         opt/node/bin/node \
+         opt/opencode/node_modules/@opencode/cli-linux-arm64/bin/opencode \
+         opt/opencode/node_modules/@openchamber/web/bin/cli.js; do
+  if [ -e "$ROOTFS/$f" ]; then note "$f" OK; else note "$f" MISSING; fail=1; fi
+done
+
+echo "== entrypoint symlinks"
+for l in opt/opencode/node_modules/@opencode/cli/bin/opencode.exe \
+         opt/opencode/node_modules/.bin/openchamber \
+         opt/opencode/node_modules/.bin/opencode; do
+  t="$(readlink "$ROOTFS/$l" 2>/dev/null || true)"
+  if [ -n "$t" ] && [ -e "$(dirname "$ROOTFS/$l")/$t" ]; then note "$l -> $t" OK
+  else note "$l -> ${t:-<not a symlink>}" BROKEN; fail=1; fi
+done
+
+echo "== ELF dependencies"
+missing=0
+checked=0
+while IFS= read -r -d '' bin; do
+  # Only static headers are cheap to read; skip symlinks and non-ELF files.
+  [ -L "$bin" ] && continue
+  head -c 4 "$bin" | grep -q $'\x7fELF' || continue
+  checked=$((checked + 1))
+  while read -r lib; do
+    [ -z "$lib" ] && continue
+    if ! find "$ROOTFS/lib" "$ROOTFS/usr/lib" -name "$lib" -print -quit | grep -q .; then
+      echo "  MISSING $lib  (needed by ${bin#$ROOTFS/})"
+      missing=$((missing + 1))
+    fi
+  done < <(readelf -d "$bin" 2>/dev/null | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
+done < <(find "$ROOTFS/usr/bin" "$ROOTFS/usr/sbin" "$ROOTFS/usr/lib" \
+              "$ROOTFS/opt/node/bin" "$ROOTFS/opt/opencode/node_modules/@opencode/cli-linux-arm64/bin" \
+              -type f -print0 2>/dev/null)
+
+note "ELF files checked" "$checked"
+if [ "$missing" -ne 0 ]; then echo "  $missing unresolved libraries"; fail=1; fi
+
+echo "== host smoke test (guest binaries run natively on arm64)"
+NODE="$ROOTFS/opt/node/bin/node"
+if "$NODE" --version >/dev/null 2>&1; then note "node" "$("$NODE" --version)"; else note "node" FAILED; fail=1; fi
+if "$ROOTFS/usr/bin/rg" --version >/dev/null 2>&1; then
+  note "ripgrep" "$("$ROOTFS/usr/bin/rg" --version | head -1)"; else note "ripgrep" FAILED; fail=1; fi
+if GIT_EXEC_PATH="$ROOTFS/usr/lib/git-core" "$ROOTFS/usr/bin/git" --version >/dev/null 2>&1; then
+  note "git" "$(GIT_EXEC_PATH="$ROOTFS/usr/lib/git-core" "$ROOTFS/usr/bin/git" --version)"; else note "git" FAILED; fail=1; fi
+
+echo
+if [ "$fail" -eq 0 ]; then echo "runtime check: OK"; else echo "runtime check: FAILED" >&2; exit 1; fi

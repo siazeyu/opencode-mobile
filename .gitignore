@@ -1,0 +1,21 @@
+# Gradle / Android Studio
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+
+# Generated runtime payload (rebuild with scripts/build-runtime.sh)
+app/src/main/assets/runtime-arm64.tar.xz
+app/src/main/assets/runtime-version.txt
+
+# Generated proot binaries (rebuild with scripts/fetch-proot.sh)
+app/src/main/jniLibs/arm64-v8a/*.so
+
+# APK signing key: keep the same key so updates can replace the app
+# without uninstalling it (uninstall deletes all app data).
+signing/
+
+# OS noise
+.DS_Store

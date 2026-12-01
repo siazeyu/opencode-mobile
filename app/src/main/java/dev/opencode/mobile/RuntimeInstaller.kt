@@ -1,0 +1,223 @@
+package dev.opencode.mobile
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.os.StatFs
+import java.io.File
+import java.io.FilterInputStream
+
+/**
+ * Installs the runtime that ships inside the APK. No network access is needed:
+ * Ubuntu, Node, the OpenCode CLI and the OpenChamber web UI are all packed into
+ * assets/runtime-arm64.tar.xz (built by scripts/build-runtime.sh).
+ */
+class RuntimeInstaller(private val context: Context) {
+
+    private val runtimeDir = File(context.filesDir, "runtime")
+    private val rootfsDir = File(runtimeDir, "rootfs")
+    private val workspaceDir = File(context.filesDir, "workspace")
+
+    /**
+     * The guest's /root, kept outside the rootfs and bind-mounted at start.
+     * Re-extracting the runtime (every asset version bump) replaces the rootfs
+     * but never touches this directory, so sessions, credentials, shell history
+     * and anything else the agent writes under ~ survive app/runtime updates.
+     */
+    private val homeDir = File(context.filesDir, "home")
+
+    private val readyMarker = File(runtimeDir, ".ready")
+
+    fun isReady(): Boolean {
+        if (!readyMarker.isFile) return false
+        if (readyMarker.readText().trim() != assetVersion()) return false
+        return File(rootfsDir, "usr/local/bin/oc-runtime").isFile &&
+            File(rootfsDir, "opt/opencode/node_modules/@openchamber/web").isDirectory
+    }
+
+    private fun assetVersion(): String = runCatching {
+        context.assets.open(ASSET_VERSION).bufferedReader().use { it.readText().trim() }
+    }.getOrDefault("")
+
+    fun ensure(onProgress: (String) -> Unit) {
+        workspaceDir.mkdirs()
+        ensureHomeDirs()
+
+        if (isReady()) {
+            // An install created before the home split still keeps everything
+            // inside the rootfs; move it out exactly once.
+            migrateLegacyHome(onProgress)
+            onProgress("运行时已就绪")
+            return
+        }
+
+        runtimeDir.mkdirs()
+        // The old rootfs is about to be deleted: rescue anything the user
+        // created inside it into the persistent home first.
+        migrateLegacyHome(onProgress)
+        // A partial extraction from a previous failed launch must not be reused.
+        if (rootfsDir.exists()) rootfsDir.deleteRecursively()
+        rootfsDir.mkdirs()
+
+        val assetSize = runCatching { context.assets.openFd(ASSET_RUNTIME).use { it.length } }
+            .getOrDefault(160L * 1024 * 1024)
+        val needed = assetSize * 5L // the xz payload expands to ~943 MB
+        val free = StatFs(context.filesDir.absolutePath).availableBytes
+        if (free < needed) {
+            throw IllegalStateException(
+                "存储空间不足：需要约 ${needed / 1024 / 1024} MB，可用 ${free / 1024 / 1024} MB"
+            )
+        }
+
+        onProgress("正在解压内置运行时（首次启动，约需 1–3 分钟）…")
+        var consumed = 0L
+        var entries = 0
+        context.assets.open(ASSET_RUNTIME).use { raw ->
+            val counting = object : FilterInputStream(raw) {
+                override fun read(): Int = super.read().also { if (it >= 0) consumed++ }
+                override fun read(b: ByteArray, off: Int, len: Int): Int =
+                    super.read(b, off, len).also { if (it > 0) consumed += it }
+            }
+            TarExtractor.extractXz(counting, rootfsDir) {
+                entries++
+                if (entries % 500 == 0) {
+                    onProgress("正在解压运行时… 已写入 $entries 个文件")
+                }
+            }
+        }
+
+        onProgress("正在写入基础配置…")
+        prepareGuest()
+        readyMarker.writeText(assetVersion())
+        onProgress("运行时解压完成（${consumed / 1024 / 1024} MB 压缩数据）")
+    }
+
+    private fun prepareGuest() {
+        File(rootfsDir, "tmp").mkdirs()
+        File(rootfsDir, "root/workspace").mkdirs()
+        File(rootfsDir, "root/.config/opencode").mkdirs()
+        File(rootfsDir, "root/.local/share/opencode").mkdirs()
+        File(rootfsDir, "root/.cache").mkdirs()
+        File(rootfsDir, "etc").mkdirs()
+        // Copy the image's dotfiles into the persistent home, without ever
+        // overwriting something the user already has there.
+        ensureHomeDirs()
+        preserveHome()
+        refreshNetwork()
+    }
+
+    /**
+     * One-time move of an install that kept its data inside the rootfs. The
+     * marker makes later starts cheap: without it every start would walk the
+     * whole (possibly large) session tree.
+     */
+    private fun migrateLegacyHome(onProgress: (String) -> Unit) {
+        val marker = File(homeDir, HOME_MARKER)
+        if (marker.isFile) return
+        if (File(rootfsDir, "root").isDirectory && homeDir.list()?.isNotEmpty() == true) {
+            onProgress("正在把旧版数据迁移到持久目录…")
+        }
+        preserveHome()
+        runCatching { marker.writeText(assetVersion()) }
+    }
+
+    /**
+     * Mount points and the two directories the CLI insists on. They live in the
+     * persistent home because that is what gets bind-mounted at /root; the
+     * same paths inside the rootfs are hidden once the runtime starts.
+     */
+    private fun ensureHomeDirs() {
+        homeDir.mkdirs()
+        listOf(
+            "",
+            "workspace",
+            "storage",
+            "disks",
+            ".config/opencode",
+            ".local/share/opencode",
+            ".cache"
+        ).forEach { File(homeDir, it).mkdirs() }
+    }
+
+    /**
+     * Merges the current rootfs /root into [homeDir], never overwriting a file
+     * that already exists. Used to migrate a pre-home-split install and to seed
+     * a fresh home with the image dotfiles after extraction.
+     *
+     * workspace/storage/disks are bind mount points handled by ProotLauncher;
+     * .cache is rebuilt on demand and would only slow the upgrade down.
+     */
+    private fun preserveHome() {
+        val imageRoot = File(rootfsDir, "root")
+        if (!imageRoot.isDirectory) return
+        homeDir.mkdirs()
+        imageRoot.listFiles()?.forEach { source ->
+            if (source.name in HOME_EXCLUDED) return@forEach
+            mergeInto(source, File(homeDir, source.name))
+        }
+    }
+
+    private fun mergeInto(source: File, target: File) {
+        if (source.isDirectory) {
+            if (target.exists() && !target.isDirectory) return
+            target.mkdirs()
+            source.listFiles()?.forEach { child ->
+                mergeInto(child, File(target, child.name))
+            }
+            return
+        }
+        if (target.exists()) return
+        runCatching {
+            target.parentFile?.mkdirs()
+            source.copyTo(target, overwrite = false)
+        }
+    }
+
+    /**
+     * Rewrites the guest resolver files. Android switches DNS servers when the
+     * phone moves between Wi-Fi/cellular, so this is refreshed on every start
+     * instead of only at install time.
+     */
+    fun refreshNetwork() {
+        if (!rootfsDir.isDirectory) return
+        File(rootfsDir, "etc").mkdirs()
+        writeAtomically(File(rootfsDir, "etc/resolv.conf"), buildResolvConf())
+        writeAtomically(
+            File(rootfsDir, "etc/hosts"),
+            "127.0.0.1 localhost\n::1 localhost\n"
+        )
+    }
+
+    /** glibc reads resolv.conf on every lookup, so never expose a half-written file. */
+    private fun writeAtomically(target: File, content: String) {
+        val temp = File(target.parentFile, "${target.name}.tmp")
+        temp.writeText(content)
+        if (!temp.renameTo(target)) {
+            target.writeText(content)
+            temp.delete()
+        }
+    }
+
+    private fun buildResolvConf(): String {
+        val servers: List<String> = runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+                ?: return@runCatching emptyList<String>()
+            val network = cm.activeNetwork ?: return@runCatching emptyList<String>()
+            cm.getLinkProperties(network)?.dnsServers
+                ?.mapNotNull { it.hostAddress }
+                // Scoped link-local addresses ("fe80::1%wlan0") are not valid
+                // resolv.conf entries; the zone index is meaningless inside proot.
+                ?.filterNot { it.contains('%') || it.startsWith("fe80", ignoreCase = true) }
+                ?: emptyList()
+        }.getOrDefault(emptyList())
+
+        val effective = if (servers.isEmpty()) listOf("8.8.8.8", "1.1.1.1") else servers
+        return effective.distinct().joinToString("\n", postfix = "\n") { "nameserver $it" }
+    }
+
+    companion object {
+        private const val ASSET_RUNTIME = "runtime-arm64.tar.xz"
+        private const val ASSET_VERSION = "runtime-version.txt"
+        private val HOME_EXCLUDED = setOf("workspace", "storage", "disks", ".cache")
+        private const val HOME_MARKER = ".oc-home-migrated"
+    }
+}

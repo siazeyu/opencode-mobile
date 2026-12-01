@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenCode Mobile</string>
+    <string name="channel_runtime">运行状态</string>
+    <string name="channel_runtime_desc">保持 OpenCode 运行时在后台运行</string>
+    <string name="status_preparing">正在准备运行时…</string>
+    <string name="status_starting">正在启动 OpenCode…</string>
+    <string name="status_ready">已就绪</string>
+    <string name="status_error">启动失败</string>
+    <string name="status_login_failed">登录本地服务失败，请点重试</string>
+    <string name="retry">重试</string>
+    <string name="stop">停止</string>
+    <string name="allow">允许</string>
+    <string name="later">稍后</string>
+    <string name="open_settings">去设置</string>
+    <string name="continue_without">继续使用</string>
+    <string name="storage_title">允许访问手机存储</string>
+    <string name="storage_message">授权后，手机共享存储会挂载为运行环境里的 /sdcard（即 /root/storage），OpenCode 可以直接读写照片、文档和项目文件夹。文件只在本机处理，不会上传。</string>
+    <string name="storage_denied_title">未获得存储权限</string>
+    <string name="storage_denied_message">你可以在系统设置中手动授予「文件和媒体」权限；返回应用后会自动重新挂载 /sdcard。</string>
+    <string name="battery_title">允许后台运行</string>
+    <string name="battery_message">Android 会在省电模式下冻结后台进程。请允许本应用忽略电池优化，否则 OpenCode 服务可能在息屏一段时间后停止。</string>
+    <string name="cancel">取消</string>
+    <string name="close">关闭</string>
+    <string name="later_short">稍后</string>
+    <string name="restart_now">立即重启</string>
+
+    <string name="fab_menu">菜单</string>
+    <string name="fab_mounts">磁盘映射</string>
+    <string name="fab_permissions">权限</string>
+    <string name="fab_logs">查看日志</string>
+    <string name="logs_title">运行时日志</string>
+    <string name="logs_empty">还没有日志。运行时启动后这里会显示 proot 与 OpenChamber 的输出。</string>
+    <string name="fab_reload">重新加载页面</string>
+    <string name="fab_restart">重启运行时</string>
+    <string name="fab_exit">退出</string>
+
+    <string name="exit_title">退出 OpenCode Mobile？</string>
+    <string name="exit_message">退出后运行时可以继续在后台工作，也可以一起停止。停止后正在运行的命令会被中断。</string>
+    <string name="exit_background">后台运行并退出</string>
+    <string name="exit_stop">停止并退出</string>
+
+    <string name="mounts_title">磁盘映射</string>
+    <string name="mounts_empty">还没有映射任何目录。添加后，手机上的文件夹会出现在运行环境的 /root/disks 下。</string>
+    <string name="mount_add">添加映射</string>
+    <string name="mount_remove">移除这个映射</string>
+    <string name="mount_row">%1$s\n%2$s  →  %3$s</string>
+    <string name="mount_name_title">映射名称</string>
+    <string name="mount_name_message">该目录会挂载为 /root/disks/「名称」。\n来源：%1$s</string>
+    <string name="mount_name_invalid">名称只能用字母、数字、点、下划线或短横线（1–32 个字符）</string>
+    <string name="mount_name_taken">这个名称已存在</string>
+    <string name="mount_path_failed">无法把这个目录转换成文件路径，请换一个目录（例如「内部存储」下的文件夹）</string>
+    <string name="mount_no_picker">系统没有文件选择器，无法选择目录</string>
+    <string name="mount_added_hint">已保存。重启运行时会挂载到 /root/disks，现在重启吗？</string>
+    <string name="mount_removed_hint">已移除。重启运行时后生效，现在重启吗？</string>
+
+    <string name="permissions_title">系统权限</string>
+    <string name="permission_storage">存储权限（读写 /sdcard）</string>
+    <string name="permission_battery">后台运行（忽略电池优化）</string>
+    <string name="permission_notifications">通知权限（运行时状态）</string>
+    <string name="permission_granted">已授权</string>
+    <string name="permission_grant">去授权</string>
+    <string name="permission_note">存储权限用于把手机共享存储挂载为 /sdcard；挑选单个目录可以在「磁盘映射」里添加，不需要额外权限。</string>
+</resources>
