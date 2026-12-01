@@ -34,6 +34,9 @@
 - Android 构建工具下载增加 SHA256 校验；打包前校验运行时与 `jniLibs` 是否齐全。
 - 运行时裁剪：TypeScript `.d.ts`、非 arm64 的 `7zip-bin`、Node 调试符号；保留
   `usr/share/doc/*/copyright` 与 npm 包的 LICENSE/COPYING/NOTICE。
+- 运行时构建兼容 Android 上 proot 的 `--link2symlink`：硬链接会被实体化，不再留下
+  悬空 `.l2s.*` 链接；若 npm 仍弄丢 opencode 平台二进制，会从固定 SHA256 的
+  tarball 恢复。`check-runtime.sh` 现在会实际执行 `opencode --version`。
 - CI 静态检查、`SECURITY.md`、404 页面；官网版本与 APK 体积自动跟随最新 release。
 
 ### 变更

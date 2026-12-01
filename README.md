@@ -296,7 +296,7 @@ WebView 回到底时按返回键：
   `targetSdk ≥ 29` 会被 SELinux 禁止 `execve`，Termux 同样如此）。副作用是无法上架
   Google Play，安装时可能看到「为旧版 Android 构建」提示。
 * 仅 arm64-v8a；不支持 32 位设备与 x86 模拟器。
-* 运行时约 900 MiB（解压后），APK 约 245 MB；首次解压建议预留 1.5 GB 可用空间。
+* 运行时解压后约 856 MiB，APK 约 224 MB；首次解压建议预留 1.5 GB 可用空间。
 * 没有做增量更新：换版本需要重新打包 `assets/runtime-arm64.tar.xz`。
 * 未在真机上验证 proot 启动链路（本仓库的构建机只能验证到 Node/OpenChamber 层），
   首次上机请按 `docs/ARCHITECTURE.md` 的自检清单逐项确认。

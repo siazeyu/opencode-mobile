@@ -72,7 +72,7 @@ libproot.so --link2symlink --kill-on-exit -0 \
 
 ## 4. 运行时内容
 
-`scripts/build-runtime.sh` 产出的 `runtime-arm64.tar.xz`（约 233 MB，解压约 943 MB）：
+`scripts/build-runtime.sh` 产出的 `runtime-arm64.tar.xz`（约 223 MB，解压约 856 MB）：
 
 ```
 /opt/node/                        Node.js v24.23.0（含 npm，去掉 include/docs）

@@ -133,9 +133,17 @@ if [ ! -x "$KOTLINC" ]; then
     KOTLINC="$(command -v kotlinc)"
   else
     fetch "$KOTLIN_ZIP" "$KOTLIN_SHA" "$DL/kotlin.zip"
-    unzip -qo "$DL/kotlin.zip" -d "$DL"
+    [ -f "$DL/kotlinc/bin/kotlinc" ] || unzip -qo "$DL/kotlin.zip" -d "$DL"
     KOTLINC="$DL/kotlinc/bin/kotlinc"
   fi
+fi
+# Some filesystems (Android app storage, FUSE) drop the execute bit that the
+# zip stored, and chmod is a no-op there. The compiler is a shell script, so
+# running it through bash works either way.
+KOTLINC_CMD=("$KOTLINC")
+if [ ! -x "$KOTLINC" ]; then
+  [ -f "$KOTLINC" ] || { echo "kotlinc not found at $KOTLINC" >&2; exit 1; }
+  KOTLINC_CMD=(bash "$KOTLINC")
 fi
 
 rm -rf "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg"
@@ -181,7 +189,7 @@ javac -nowarn -source 17 -target 17 \
   "$BUILD/gen/dev/opencode/mobile/BuildConfig.java"
 
 log "kotlinc: app sources"
-"$KOTLINC" -nowarn -jvm-target 17 \
+"${KOTLINC_CMD[@]}" -nowarn -jvm-target 17 \
   -classpath "$ANDROID_JAR:$DL/commons-compress.jar:$DL/xz.jar:$BUILD/classes" \
   -d "$BUILD/classes" \
   "$APP"/java/dev/opencode/mobile/*.kt

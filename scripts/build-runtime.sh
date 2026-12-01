@@ -23,8 +23,21 @@ NODE_URL="https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-arm64.t
 NODE_SHA="2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b"
 OPENCODE_VERSION="2.4.3"
 OPENCHAMBER_VERSION="2.8.2"
+# Platform tarball for the glibc arm64 CLI. npm's extraction is not reliable on
+# every filesystem (it can leave a dangling `.l2s.*` symlink instead of the
+# binary), so the build can restore it from this pinned archive.
+OPENCODE_ARM64_TGZ="https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-$OPENCODE_VERSION.tgz"
+OPENCODE_ARM64_SHA="b6310e052c3403902f637f4a56890afe4e7d570fe131f153b198006d711741a3"
 
 log() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+
+# Some FUSE-backed filesystems (Android app storage) intermittently report a
+# directory as non-empty during a recursive delete; a second pass always wins.
+wipe() { # dir
+  rm -rf "$1" 2>/dev/null || true
+  if [ -e "$1" ]; then rm -rf "$1" 2>/dev/null || true; fi
+  if [ -e "$1" ]; then echo "could not remove $1" >&2; exit 1; fi
+}
 
 need() { command -v "$1" >/dev/null || { echo "missing: $1" >&2; exit 1; }; }
 need curl
@@ -50,13 +63,13 @@ fetch "$NODE_URL" "$NODE_SHA" "$DL_DIR/node.tar.xz"
 
 if [ "${1:-}" != "--keep-rootfs" ] || [ ! -d "$ROOTFS" ]; then
   log "extract Ubuntu base"
-  rm -rf "$ROOTFS"
+  wipe "$ROOTFS"
   mkdir -p "$ROOTFS"
   tar -xzmf "$DL_DIR/ubuntu-base.tar.gz" -C "$ROOTFS" --numeric-owner
 fi
 
 log "install Node $NODE_VERSION"
-rm -rf "$ROOTFS/opt/node"
+wipe "$ROOTFS/opt/node"
 mkdir -p "$ROOTFS/opt/node"
 tar -xJf "$DL_DIR/node.tar.xz" -C "$ROOTFS/opt/node" --strip-components=1 --numeric-owner
 ln -sfn /opt/node/bin/node "$ROOTFS/usr/local/bin/node"
@@ -103,10 +116,38 @@ apt_guest install -y -qq --download-only --no-install-recommends \
   unzip zip xz-utils jq ripgrep \
   tzdata
 
+# proot runs the guest with --link2symlink (the Android app needs it), so every
+# link(2) — including the one tar uses for hardlink entries — is emulated
+# through `.l2s.*` temp entries, and lstat hides that the public name is really
+# a symlink. Reading the public name still returns the content, so copying each
+# multiply-linked file and renaming it over itself turns the emulated link into
+# real data; only then can the staging names be deleted without breaking the
+# file. Doing this after extraction keeps every binary intact.
+materialize_hardlinks() { # root
+  # Fast path for normal filesystems, where link(2) works and no staging
+  # entries appear: leave real hardlinks (and their shared blocks) alone.
+  find "$1" -name '.l2s.*' -print -quit 2>/dev/null | grep -q . || return 0
+  local f mode
+  while IFS= read -r -d '' f; do
+    case "${f##*/}" in .l2s.*) continue ;; esac # staging names are deleted below
+    mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"
+    cp -f "$f" "$f.oc-copy" || { echo "copy failed: $f" >&2; exit 1; }
+    chmod "$mode" "$f.oc-copy" 2>/dev/null || true
+    mv -f "$f.oc-copy" "$f"
+  done < <(find "$1" -type f -links +1 -print0 2>/dev/null)
+  find "$1" -name '.l2s.*' -delete 2>/dev/null || true
+  if find "$1" -name '.l2s.*' -print -quit 2>/dev/null | grep -q .; then
+    echo "ERROR: link2symlink artifacts remain under $1" >&2
+    exit 1
+  fi
+}
+
 log "unpack guest .deb files"
 for deb in "$APT_CACHE"/archives/*.deb; do
   dpkg-deb --extract "$deb" "$ROOTFS"
 done
+# Base, Node and .deb extraction have all created their links by now.
+materialize_hardlinks "$ROOTFS"
 
 # ldconfig(8) can regenerate the cache for a different root.
 ldconfig -r "$ROOTFS"
@@ -118,7 +159,7 @@ find "$ROOTFS/usr/share/ca-certificates" -name '*.crt' -print0 | sort -z | xargs
 ln -sfn /etc/ssl/certs/ca-certificates.crt "$ROOTFS/etc/ssl/certs/cert.pem"
 
 log "install OpenCode $OPENCODE_VERSION + OpenChamber $OPENCHAMBER_VERSION"
-rm -rf "$NPM_DIR"
+wipe "$NPM_DIR"
 mkdir -p "$NPM_DIR"
 # The committed lockfile pins the whole transitive tree. Without it npm resolved
 # fresh versions on every build, so the APK contents drifted between releases.
@@ -134,7 +175,11 @@ fi
 # nothing to copy. Retry a few times, then verify instead of trusting npm.
 installed=0
 for attempt in 1 2 3; do
-  if ( cd "$NPM_DIR" && npm ci --omit=dev --no-audit --no-fund --loglevel=error ); then
+  # --ignore-scripts: the build never runs dependency lifecycle scripts. Besides
+  # being safer, it avoids @opencode/cli's hardlink-based postinstall, which
+  # proot's --link2symlink would corrupt (it turns the 270 MB binary into a
+  # `.l2s.*` symlink chain).
+  if ( cd "$NPM_DIR" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error ); then
     installed=1
     break
   fi
@@ -142,6 +187,20 @@ for attempt in 1 2 3; do
   sleep 5
 done
 [ "$installed" = 1 ] || { echo "npm ci failed after 3 attempts" >&2; exit 1; }
+
+PLATFORM_BIN="$NPM_DIR/node_modules/@opencode/cli-linux-arm64/bin"
+if [ -L "$PLATFORM_BIN/opencode" ] || [ ! -s "$PLATFORM_BIN/opencode" ]; then
+  log "restore the opencode arm64 binary from its tarball"
+  fetch "$OPENCODE_ARM64_TGZ" "$OPENCODE_ARM64_SHA" "$DL_DIR/opencode-cli-linux-arm64.tgz"
+  rm -f "$PLATFORM_BIN/opencode"
+  tar -xzf "$DL_DIR/opencode-cli-linux-arm64.tgz" \
+    -C "$PLATFORM_BIN" --strip-components=2 package/bin/opencode
+  chmod 755 "$PLATFORM_BIN/opencode"
+fi
+if find "$NPM_DIR/node_modules" -name '.l2s.*' -print -quit 2>/dev/null | grep -q .; then
+  echo "ERROR: link2symlink artifacts under node_modules; keep --ignore-scripts" >&2
+  exit 1
+fi
 
 CLI_ARM64="$NPM_DIR/node_modules/@opencode/cli-linux-arm64/bin/opencode"
 if [ ! -x "$CLI_ARM64" ]; then
@@ -154,14 +213,13 @@ fi
 log "prune foreign platform binaries"
 rm -rf "$NPM_DIR/node_modules/@opencode/cli-linux-arm64-musl" || true
 rm -rf "$NPM_DIR/node_modules/@types" || true
-# The @opencode/cli postinstall copies the platform build to bin/opencode.exe.
-# Keep a single copy: point the launcher at the arm64 build instead.
+# @opencode/cli's postinstall (skipped above) normally copies the platform
+# build to bin/opencode.exe. Point the launcher at the single arm64 binary
+# instead of storing a second 270 MB copy.
 CLI_BIN="$NPM_DIR/node_modules/@opencode/cli/bin/opencode.exe"
 CLI_ARM64="$NPM_DIR/node_modules/@opencode/cli-linux-arm64/bin/opencode"
-if [ -f "$CLI_BIN" ] && [ -f "$CLI_ARM64" ]; then
-  rm -f "$CLI_BIN"
-  ln -s ../../cli-linux-arm64/bin/opencode "$CLI_BIN"
-fi
+rm -f "$CLI_BIN"
+ln -s ../../cli-linux-arm64/bin/opencode "$CLI_BIN"
 find "$NPM_DIR/node_modules" -maxdepth 3 -type d \( -name darwin-arm64 -o -name darwin-x64 -o -name win32-arm64 -o -name win32-x64 -o -name linux-x64 \) -prune -exec rm -rf {} + 2>/dev/null || true
 # npm installs the musl builds next to the glibc ones (the platform packages do
 # not declare libc), and the guest is Ubuntu/glibc: drop the duplicates.
@@ -178,7 +236,7 @@ find "$NPM_DIR/node_modules" -type d -name '7zip-bin' 2>/dev/null | while IFS= r
     -exec rm -rf {} + 2>/dev/null || true
 done
 
-rm -rf "$ROOTFS/opt/opencode"
+wipe "$ROOTFS/opt/opencode"
 mkdir -p "$ROOTFS/opt/opencode"
 cp -a "$NPM_DIR/node_modules" "$ROOTFS/opt/opencode/node_modules"
 cp "$NPM_DIR/package.json" "$ROOTFS/opt/opencode/package.json"

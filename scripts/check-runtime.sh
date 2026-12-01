@@ -59,8 +59,10 @@ if find "$ROOTFS/opt/opencode/node_modules" -name '*.d.ts' -print -quit 2>/dev/n
 else
   note "node_modules/*.d.ts" ABSENT
 fi
-if find "$ROOTFS/opt/opencode/node_modules" -path '*/7zip-bin/*' -type f \
-    ! -path '*/7zip-bin/linux/arm64/*' -print -quit 2>/dev/null | grep -q .; then
+if find "$ROOTFS/opt/opencode/node_modules" -type f \
+    \( -path '*/7zip-bin/mac/*' -o -path '*/7zip-bin/win/*' -o \
+       \( -path '*/7zip-bin/linux/*' ! -path '*/7zip-bin/linux/arm64/*' \) \) \
+    -print -quit 2>/dev/null | grep -q .; then
   note "7zip-bin foreign platforms" PRESENT; fail=1
 else
   note "7zip-bin foreign platforms" ABSENT
@@ -81,6 +83,12 @@ if "$ROOTFS/usr/bin/rg" --version >/dev/null 2>&1; then
   note "ripgrep" "$("$ROOTFS/usr/bin/rg" --version | head -1)"; else note "ripgrep" FAILED; fail=1; fi
 if GIT_EXEC_PATH="$ROOTFS/usr/lib/git-core" "$ROOTFS/usr/bin/git" --version >/dev/null 2>&1; then
   note "git" "$(GIT_EXEC_PATH="$ROOTFS/usr/lib/git-core" "$ROOTFS/usr/bin/git" --version)"; else note "git" FAILED; fail=1; fi
+# The opencode CLI is a single large binary; a broken symlink or a missing
+# platform package is invisible to the file checks above, so execute it.
+if OC_VERSION="$("$ROOTFS/opt/opencode/node_modules/@opencode/cli-linux-arm64/bin/opencode" --version 2>/dev/null)"; then
+  note "opencode" "$OC_VERSION"; else note "opencode" FAILED; fail=1; fi
+if OC_SETUP_VERSION="$("$NODE" "$ROOTFS/opt/opencode/node_modules/@openchamber/web/build/bin/cli.js" --version 2>/dev/null)"; then
+  note "openchamber" "$OC_SETUP_VERSION"; else note "openchamber" FAILED; fail=1; fi
 
 echo
 if [ "$fail" -eq 0 ]; then echo "runtime check: OK"; else echo "runtime check: FAILED" >&2; exit 1; fi
