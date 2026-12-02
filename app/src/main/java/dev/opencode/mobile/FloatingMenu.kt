@@ -2,7 +2,9 @@ package dev.opencode.mobile
 
 import android.app.Activity
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -37,28 +39,33 @@ class FloatingMenu(
 
     private val bubble = TextView(activity).apply {
         text = "≡"
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
+        setTextColor(MonitorTheme.TEXT)
+        setTypeface(Typeface.DEFAULT, Typeface.BOLD)
         gravity = Gravity.CENTER
-        background = GradientDrawable().apply {
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(0xFF1B2433.toInt(), 0xFF0B0E14.toInt())
+        ).apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#E81A1A1F"))
-            setStroke(dp(1), Color.parseColor("#59FFFFFF"))
+            setStroke(dp(1), 0x804ADE80.toInt())
         }
-        elevation = dp(10).toFloat()
-        alpha = 0.92f
+        elevation = dp(12).toFloat()
+        alpha = 0.95f
         contentDescription = activity.getString(R.string.fab_menu)
     }
 
     private val menu = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor("#F41B1B20"))
-            cornerRadius = dp(16).toFloat()
-            setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(0xF2161B24.toInt(), 0xF20B0E14.toInt())
+        ).apply {
+            cornerRadius = dp(18).toFloat()
+            setStroke(dp(1), 0x33FFFFFF)
         }
-        elevation = dp(14).toFloat()
-        setPadding(dp(6), dp(6), dp(6), dp(6))
+        elevation = dp(16).toFloat()
+        setPadding(dp(8), dp(8), dp(8), dp(8))
         visibility = View.GONE
     }
 
@@ -82,6 +89,7 @@ class FloatingMenu(
                 Gravity.TOP or Gravity.START
             )
         )
+        menu.addView(menuHeader())
         actions.forEach { menu.addView(itemView(it)) }
         bubble.setOnTouchListener(Drag())
 
@@ -108,22 +116,48 @@ class FloatingMenu(
         }.start()
     }
 
+    private fun menuHeader(): TextView = TextView(activity).apply {
+        text = activity.getString(R.string.fab_menu_title)
+        setTextColor(MonitorTheme.MUTED)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        letterSpacing = 0.08f
+        setPadding(dp(12), dp(6), dp(12), dp(8))
+    }
+
     private fun itemView(action: Action): TextView = TextView(activity).apply {
         text = action.label
-        setTextColor(Color.WHITE)
+        setTextColor(0xFFE8ECF2.toInt())
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        setPadding(dp(18), dp(12), dp(18), dp(12))
+        setPadding(dp(14), dp(11), dp(14), dp(11))
+        background = itemBackground()
         isClickable = true
+        isFocusable = true
         setOnClickListener {
             close()
             action.onSelect()
         }
         setOnTouchListener { view, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> view.alpha = 0.55f
+                MotionEvent.ACTION_DOWN -> view.alpha = 0.6f
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.alpha = 1f
             }
             false
+        }
+    }
+
+    /** Rounded pressed highlight without pulling in a theme-dependent ripple. */
+    private fun itemBackground(): StateListDrawable {
+        val pressed = GradientDrawable().apply {
+            setColor(0x1F4ADE80)
+            cornerRadius = dp(12).toFloat()
+        }
+        val normal = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            cornerRadius = dp(12).toFloat()
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
         }
     }
 

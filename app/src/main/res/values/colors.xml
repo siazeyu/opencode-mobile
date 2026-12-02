@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ocm_bg">#07090D</color>
+    <color name="ocm_bg_elevated">#0B0E14</color>
+    <color name="ocm_surface">#11141B</color>
+    <color name="ocm_surface_high">#171B24</color>
+    <color name="ocm_stroke">#26FFFFFF</color>
+    <color name="ocm_text">#F5F7FA</color>
+    <color name="ocm_muted">#9AA4B2</color>
+    <color name="ocm_accent">#4ADE80</color>
+    <color name="ocm_accent_soft">#1F4ADE80</color>
+    <color name="ocm_blue">#60A5FA</color>
+    <color name="ocm_warning">#FBBF24</color>
+    <color name="ocm_danger">#F87171</color>
+</resources>

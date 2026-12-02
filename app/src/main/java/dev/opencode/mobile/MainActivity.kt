@@ -13,11 +13,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -64,13 +67,25 @@ class MainActivity : Activity() {
     private lateinit var overlay: View
     private lateinit var status: TextView
     private lateinit var progress: ProgressBar
+    private lateinit var pageProgress: ProgressBar
     private lateinit var retry: Button
     private lateinit var root: FrameLayout
     private lateinit var floating: FloatingMenu
 
     private val prefs by lazy { Prefs(this) }
     private val mounts by lazy { MountStore(this) }
+    private val systemMonitor by lazy { SystemMonitor(this) }
     private var speechBridge: SpeechBridge? = null
+
+    private var monitorPanel: MonitorPanel? = null
+    private var monitorScrim: View? = null
+    private val monitorHandler = Handler(Looper.getMainLooper())
+    private val monitorTick = object : Runnable {
+        override fun run() {
+            monitorPanel?.refresh()
+            monitorHandler.postDelayed(this, 1_000L)
+        }
+    }
 
     /**
      * Capability token for the speech bridge. addJavascriptInterface exposes the
@@ -118,6 +133,7 @@ class MainActivity : Activity() {
         overlay = findViewById(R.id.overlay)
         status = findViewById(R.id.status)
         progress = findViewById(R.id.progress)
+        pageProgress = findViewById(R.id.page_progress)
         retry = findViewById(R.id.retry)
         root = findViewById(R.id.root)
 
@@ -126,6 +142,7 @@ class MainActivity : Activity() {
             this,
             root,
             listOf(
+                FloatingMenu.Action(getString(R.string.fab_monitor)) { toggleMonitor() },
                 FloatingMenu.Action(getString(R.string.fab_mounts)) { showMounts() },
                 FloatingMenu.Action(getString(R.string.fab_permissions)) { showPermissions() },
                 FloatingMenu.Action(getString(R.string.fab_logs)) { showLogs() },
@@ -172,6 +189,10 @@ class MainActivity : Activity() {
             webView.onResume()
             webView.resumeTimers()
         }
+        if (monitorPanel != null) {
+            monitorHandler.removeCallbacks(monitorTick)
+            monitorHandler.post(monitorTick)
+        }
 
         // The user may have granted storage from the system settings and come
         // back before the runtime was ever started. If the permission is still
@@ -204,6 +225,7 @@ class MainActivity : Activity() {
             webView.onPause()
             webView.pauseTimers()
         }
+        if (monitorPanel != null) monitorHandler.removeCallbacks(monitorTick)
         super.onPause()
     }
 
@@ -340,6 +362,12 @@ class MainActivity : Activity() {
         pendingSpeechLang = null
         RuntimeState.removeListener(stateListener)
 
+        monitorHandler.removeCallbacks(monitorTick)
+        monitorPanel?.let { root.removeView(it) }
+        monitorPanel = null
+        monitorScrim?.let { root.removeView(it) }
+        monitorScrim = null
+
         // A destroyed activity must not leave its renderer and JS bridge alive:
         // the native WebView outlives the Java object and keeps the Activity
         // (and its handlers) reachable.
@@ -383,6 +411,10 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (monitorPanel != null) {
+            closeMonitor()
+            return
+        }
         if (floating.isOpen) {
             floating.close()
             return
@@ -703,6 +735,65 @@ class MainActivity : Activity() {
         overlay.visibility = View.VISIBLE
         progress.visibility = if (showError) View.GONE else View.VISIBLE
         retry.visibility = if (showError) View.VISIBLE else View.GONE
+        if (showError) pageProgress.visibility = View.GONE
+    }
+
+    /**
+     * The monitor is an in-activity card rather than a dialog so it keeps the
+     * same elevation and typography as the rest of the native chrome.
+     */
+    private fun toggleMonitor() {
+        if (monitorPanel != null) {
+            closeMonitor()
+            return
+        }
+        if (root.width == 0) {
+            root.post { if (monitorPanel == null) toggleMonitor() }
+            return
+        }
+
+        val scrimView = View(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            setOnClickListener { closeMonitor() }
+        }
+        root.addView(
+            scrimView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        monitorScrim = scrimView
+
+        val panel = MonitorPanel(this, systemMonitor) { closeMonitor() }
+        panel.refresh()
+        val available = (root.width - dp(32)).coerceAtLeast(dp(240))
+        root.addView(
+            panel,
+            FrameLayout.LayoutParams(
+                minOf(dp(320), available),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+        panel.alpha = 0f
+        panel.translationY = dp(14).toFloat()
+        panel.animate().alpha(1f).translationY(0f).setDuration(170).start()
+        monitorPanel = panel
+
+        monitorHandler.removeCallbacks(monitorTick)
+        monitorHandler.post(monitorTick)
+    }
+
+    private fun closeMonitor() {
+        monitorHandler.removeCallbacks(monitorTick)
+        monitorScrim?.let { root.removeView(it) }
+        monitorScrim = null
+        val panel = monitorPanel ?: return
+        monitorPanel = null
+        panel.animate().alpha(0f).translationY(dp(10).toFloat()).setDuration(120)
+            .withEndAction { root.removeView(panel) }
+            .start()
     }
 
     /** Signs the WebView in against the loopback server, then loads the UI. */
@@ -864,7 +955,7 @@ class MainActivity : Activity() {
 
         // The page is dark; matching the native background removes the white
         // flash between surface creation and the first frame.
-        webView.setBackgroundColor(Color.BLACK)
+        webView.setBackgroundColor(MonitorTheme.BG)
 
         webView.webViewClient = object : WebViewClient() {
             /**
@@ -920,6 +1011,10 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 Log.i(TAG, "page started: $url")
+                pageProgress.animate().cancel()
+                pageProgress.alpha = 1f
+                pageProgress.progress = 0
+                pageProgress.visibility = View.VISIBLE
                 if (!pageShown) {
                     showOverlay(showError = false)
                     status.text = getString(R.string.status_starting)
@@ -976,6 +1071,21 @@ class MainActivity : Activity() {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 progress.progress = newProgress
+                if (newProgress >= 100) {
+                    pageProgress.progress = 100
+                    pageProgress.postDelayed({
+                        if (pageProgress.progress >= 100) {
+                            pageProgress.animate().alpha(0f).setDuration(220)
+                                .withEndAction { pageProgress.visibility = View.GONE }
+                                .start()
+                        }
+                    }, 260L)
+                } else {
+                    pageProgress.animate().cancel()
+                    pageProgress.alpha = 1f
+                    pageProgress.visibility = View.VISIBLE
+                    pageProgress.progress = newProgress
+                }
             }
 
             /**

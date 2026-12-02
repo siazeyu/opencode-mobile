@@ -9,6 +9,8 @@
     <string name="status_error">启动失败</string>
     <string name="status_stopped">运行时已停止，点重试重新启动</string>
     <string name="status_login_failed">登录本地服务失败，请点重试</string>
+    <string name="splash_tagline">本地优先 · 随身编码</string>
+    <string name="splash_hint">首次启动需要解压运行时，可能需要几分钟</string>
     <string name="retry">重试</string>
     <string name="stop">停止</string>
     <string name="allow">允许</string>
@@ -27,6 +29,8 @@
     <string name="restart_now">立即重启</string>
 
     <string name="fab_menu">菜单</string>
+    <string name="fab_menu_title">快捷操作</string>
+    <string name="fab_monitor">系统监控</string>
     <string name="fab_mounts">磁盘映射</string>
     <string name="fab_permissions">权限</string>
     <string name="fab_logs">查看日志</string>
