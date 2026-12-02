@@ -23,8 +23,8 @@
 - 发布工作流会校验 `versionCode` 相对上一个 Release 必须递增，并核对 APK 内的
   `versionName`/`versionCode` 与 `version.properties` 一致。
 - WebView 的麦克风授权校验请求来源，只允许当前回环运行时端口；注入语音兼容层时
-  为内联脚本生成 CSP nonce，未来启用 `script-src` 也不会被拦截。语音桥接对象还要求
-  页面能力令牌，外部 iframe 无法直接调用。
+  只给已有的 `script-src` / `script-src-elem` / `default-src` 追加 CSP nonce，没有
+  脚本指令的策略保持原样。语音桥接对象还要求页面能力令牌，外部 iframe 无法直接调用。
 - 运行时 UI 密码改为通过环境变量传给 `openchamber serve`，不再出现在 guest 进程
   的命令行里。
 
@@ -32,9 +32,13 @@
 
 - 启动后不再出现整块黑屏：Web 界面自带的 `#initial-loading` 是一个空白的深色块，
   之前宿主在文档提交（`onPageCommitVisible`）时就撤掉启动遮罩，React 挂载前会露出
-  这块近黑色页面；现在只有页面真正画出内容（离开加载态且出现文字/图像）才撤遮罩，
-  `about:blank`、错误页等非运行时文档也无法提前关掉它；60 秒仍未绘制则显示
+  这块近黑色页面；现在只有页面真正画出内容（离开加载态且出现文字/图像，或 React
+  根节点已挂载）才撤遮罩，`about:blank`、错误页等非运行时文档也无法提前关掉它；
+  60 秒仍未绘制则显示
   「界面加载超时」和重试按钮，而不是继续黑屏。
+- 修复语音兼容层的 CSP 注入把界面自己的模块脚本一并拦截的问题：运行时只发送
+  `frame-ancestors` 时不再新增 `script-src 'nonce-…'`，React 能正常挂载，不再停在
+  加载页直到 60 秒超时。
 - 解压器跳过归档开头的 `./` 根目录条目，不再把 rootfs 自身当成越界软链接；
   此前首次启动会直接以 `Blocked symlink escape: .../runtime/rootfs` 中止安装。
 - 复用遗留 proot 后启动存活监控；它退出时状态会变为错误并允许重试，而不是一直

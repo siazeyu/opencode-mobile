@@ -1184,6 +1184,12 @@ class MainActivity : Activity() {
      * inline speech shim is allowed. Without this a future `script-src` policy
      * would silently block the shim (the page-level fallback still runs, but
      * too late for the UI's feature detection).
+     *
+     * A policy without any script directive must be left alone: it does not
+     * restrict scripts, and adding a fresh `script-src 'nonce-…'` would block
+     * every external module of the UI. The runtime currently sends only
+     * `frame-ancestors`, so that mistake left the page stuck on its loading
+     * screen.
      */
     private fun cspWithNonce(policy: String, nonce: String): String {
         val token = "'nonce-$nonce'"
@@ -1193,15 +1199,12 @@ class MainActivity : Activity() {
                 .filter { it.isNotEmpty() }
                 .toMutableList()
             val scriptDirectives = setOf("script-src", "script-src-elem", "default-src")
-            var touched = false
             for (index in directives.indices) {
                 val name = directives[index].substringBefore(' ').lowercase(Locale.ROOT)
                 if (name in scriptDirectives) {
                     directives[index] = directives[index] + " " + token
-                    touched = true
                 }
             }
-            if (!touched) directives += "script-src $token"
             directives.joinToString("; ")
         }
     }
@@ -1364,7 +1367,11 @@ class MainActivity : Activity() {
             "var b=document.body;" +
             "var text=b&&b.innerText?b.innerText.trim().length:0;" +
             "var media=document.querySelectorAll('img,svg,canvas,video,iframe').length;" +
-            "return JSON.stringify({splash:splash?1:0,text:text,media:media});})()"
+            "var r=document.getElementById('root');" +
+            "var mounted=0;" +
+            "if(r){for(var i=0;i<r.children.length;i++){" +
+            "if(r.children[i].id!=='initial-loading'){mounted=1;break;}}}" +
+            "return JSON.stringify({splash:splash?1:0,text:text,media:media,mounted:mounted});})()"
         view.evaluateJavascript(script) { raw ->
             if (token != paintWatch) return@evaluateJavascript
             val inner = runCatching { JSONTokener(raw).nextValue().toString() }.getOrNull()
@@ -1373,10 +1380,13 @@ class MainActivity : Activity() {
             val splash = obj.optInt("splash", 0) == 1
             val text = obj.optInt("text", 0)
             val media = obj.optInt("media", 0)
+            val mounted = obj.optInt("mounted", 0) == 1
             // Only a page that left its loading state and shows real content
-            // counts as painted; a dark empty body does not.
-            if (!splash && (text > 0 || media > 0)) {
-                Log.i(TAG, "first paint at $url")
+            // counts as painted; a dark empty body does not. A mounted React
+            // root counts even while its first screen has no text or images
+            // yet (a spinner, a connection form with CSS-only chrome).
+            if (!splash && (text > 0 || media > 0 || mounted)) {
+                Log.i(TAG, "first paint at $url (text=$text media=$media mounted=$mounted)")
                 paintingFor = -1
                 pageShown = true
                 overlay.visibility = View.GONE
