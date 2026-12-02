@@ -28,6 +28,10 @@
 - **不可调试的发布包**：官方 APK 为 `android:debuggable="false"`，避免 `run-as` 读取
   UI 密码与模型 API Key；`--debug` 包只用于排障，不要分发；
 - **不信任用户 CA**：`network_security_config` 只为本机回环放行明文；
+- **运行时归档的包含性**：解压器拒绝 `..` 与越界硬链接，把绝对软链接改写成 rootfs
+  内的相对链接；升级时清理旧 rootfs 的遍历不会跟随软链接，避免归档条目删除用户存储；
+- **发布版本可升级**：发布工作流要求 `versionCode` 相对上一个 Release 严格递增，
+  并核对 APK 与 `version.properties` 一致；
 - **targetSdk 28**：这是 proot 能执行私有目录文件的前提，不是疏忽；代价是无法上架
   Google Play，并且新系统的部分存储/后台限制会更宽松；
 - **信任边界**：一旦攻击者已经能在设备上执行任意代码（root、adb 调试、恶意无障碍服务），

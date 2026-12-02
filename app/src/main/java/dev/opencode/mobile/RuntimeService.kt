@@ -241,6 +241,12 @@ class RuntimeService : Service() {
             acquireLocks()
             val installer = RuntimeInstaller(this)
             RuntimeState.update(RuntimeState.Phase.INSTALLING, getString(R.string.status_preparing))
+            // A proot left behind by a previous app process still owns the
+            // rootfs. Kill it before ensure() deletes/re-extracts that tree,
+            // otherwise the delete can fail or corrupt the live runtime.
+            if (!installer.isReady()) {
+                findOrphanRuntimes().forEach { terminateRuntimeProcess(it) }
+            }
             installer.ensure(
                 onProgress = { message ->
                     RuntimeState.update(RuntimeState.Phase.INSTALLING, message)
@@ -260,26 +266,29 @@ class RuntimeService : Service() {
             // A previous service instance may still own a healthy server, but a
             // random loopback port can also belong to some other app: only reuse
             // it when /health proves it is OpenChamber.
-            val leftover = findOrphanRuntime()
+            val leftovers = findOrphanRuntimes()
             if (isServerUp(port)) {
                 // Adopting requires a live proot: a bare node process whose
                 // tracer died cannot resolve guest paths and will fail later.
-                if (leftover != null && isOpenChamber(port)) {
-                    orphanPid = leftover
+                if (leftovers.isNotEmpty() && isOpenChamber(port)) {
+                    val adopted = leftovers.first()
+                    orphanPid = adopted
                     markReady(port)
+                    startOrphanMonitor(port)
                     return
                 }
                 port = rerollPort()
             }
             // Any other leftover would compete with the runtime started below.
-            if (leftover != null) {
-                killOrphanRuntime(leftover)
-                // Let it exit before starting, otherwise both proots can race
-                // for the same port.
+            if (leftovers.isNotEmpty()) {
+                leftovers.forEach { terminateRuntimeProcess(it) }
+                // A guest process may outlive its proot and keep the port for a
+                // moment; wait it out, then move to another port if it stays.
                 val until = System.currentTimeMillis() + ORPHAN_KILL_GRACE_MS
-                while (System.currentTimeMillis() < until && isRuntimeProcess(leftover)) {
+                while (System.currentTimeMillis() < until && isServerUp(port)) {
                     Thread.sleep(100)
                 }
+                if (isServerUp(port)) port = rerollPort()
             }
 
             RuntimeState.update(RuntimeState.Phase.STARTING, getString(R.string.status_starting))
@@ -345,6 +354,14 @@ class RuntimeService : Service() {
             Thread.currentThread().interrupt()
         } catch (t: Throwable) {
             if (!stopping) fail(t.message ?: t.javaClass.simpleName)
+        } finally {
+            // An unexpected exit must not leave a started proot behind with no
+            // worker to watch it. A READY runtime keeps running (waitFor blocks
+            // until it exits or the service stops it).
+            if (!stopping && RuntimeState.phase != RuntimeState.Phase.READY) {
+                process?.let { runCatching { it.destroyForcibly() } }
+                process = null
+            }
         }
     }
 
@@ -387,35 +404,87 @@ class RuntimeService : Service() {
      * service instance cannot reach it through a Process handle. Find it by
      * looking for our rootfs in the command line of this uid's /proc entries.
      */
-    private fun findOrphanRuntime(): Int? = runCatching {
+    private fun findOrphanRuntimes(): List<Int> = runCatching {
         val self = android.os.Process.myPid()
-        File("/proc").listFiles()?.firstNotNullOfOrNull { entry ->
-            val pid = entry.name.toIntOrNull() ?: return@firstNotNullOfOrNull null
-            if (pid == self) return@firstNotNullOfOrNull null
-            if (isRuntimeProcess(pid)) pid else null
-        }
-    }.getOrNull()
+        File("/proc").listFiles()
+            ?.mapNotNull { entry ->
+                val pid = entry.name.toIntOrNull() ?: return@mapNotNull null
+                if (pid == self) null else pid.takeIf { isRuntimeProcess(it) }
+            }
+            ?.sorted()
+            ?: emptyList()
+    }.getOrDefault(emptyList())
 
     /** Guards against signalling a recycled pid. */
     private fun isRuntimeProcess(pid: Int): Boolean = runCatching {
         File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).contains(prootMarker)
     }.getOrDefault(false)
 
+    /**
+     * Stops one orphan and waits for it to disappear. SIGTERM lets proot's
+     * --kill-on-exit take the guest processes with it; SIGKILL is only the
+     * fallback after a short grace period.
+     */
+    private fun terminateRuntimeProcess(pid: Int) {
+        if (!isRuntimeProcess(pid)) return
+        runCatching { android.os.Process.sendSignal(pid, 15) }
+        val deadline = System.currentTimeMillis() + ORPHAN_KILL_GRACE_MS
+        while (System.currentTimeMillis() < deadline && isRuntimeProcess(pid)) {
+            try {
+                Thread.sleep(50)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+        }
+        if (!isRuntimeProcess(pid)) return
+        runCatching { android.os.Process.sendSignal(pid, 9) }
+        val hard = System.currentTimeMillis() + 1_000
+        while (System.currentTimeMillis() < hard && isRuntimeProcess(pid)) {
+            try {
+                Thread.sleep(50)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+        }
+    }
+
+    /** Fire-and-forget variant for onDestroy, where blocking is not acceptable. */
     private fun killOrphanRuntime(pid: Int?) {
         if (pid == null || !isRuntimeProcess(pid)) return
-        // SIGTERM lets proot's --kill-on-exit take the guest processes with it.
-        // SIGKILL cannot be handled, so use it only after a short grace period
-        // (and off the caller's thread: this may run from onDestroy).
-        runCatching { android.os.Process.sendSignal(pid, 15) }
+        Thread({ terminateRuntimeProcess(pid) }, "runtime-orphan-kill")
+            .apply { isDaemon = true }
+            .start()
+    }
+
+    /**
+     * An adopted proot has no [Process] handle, so nothing notices when it
+     * dies. Poll the health endpoint and surface an error so the UI can retry.
+     */
+    private fun startOrphanMonitor(port: Int) {
         Thread({
-            val deadline = System.currentTimeMillis() + ORPHAN_KILL_GRACE_MS
-            while (System.currentTimeMillis() < deadline && isRuntimeProcess(pid)) {
-                runCatching { Thread.sleep(100) }
+            var misses = 0
+            while (!stopping && !destroyed) {
+                try {
+                    Thread.sleep(ORPHAN_MONITOR_MS)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                if (stopping || destroyed) return@Thread
+                if (!isServerUp(port) || !isOpenChamber(port)) {
+                    misses += 1
+                    if (misses >= 3) {
+                        if (!stopping && !destroyed) {
+                            fail(getString(R.string.status_stopped))
+                        }
+                        return@Thread
+                    }
+                } else {
+                    misses = 0
+                }
             }
-            if (isRuntimeProcess(pid)) {
-                runCatching { android.os.Process.sendSignal(pid, 9) }
-            }
-        }, "runtime-orphan-kill").apply { isDaemon = true }.start()
+        }, "runtime-orphan-monitor").apply { isDaemon = true }.start()
     }
 
     /**
@@ -555,6 +624,7 @@ class RuntimeService : Service() {
         private const val STARTUP_TIMEOUT_MS = 180_000L
         private const val STOP_JOIN_MS = 5_000L
         private const val ORPHAN_KILL_GRACE_MS = 2_000L
+        private const val ORPHAN_MONITOR_MS = 5_000L
         private const val MAX_LOG_BYTES = 4L * 1024 * 1024
         private const val LOG_BUFFER_BYTES = 64 * 1024
         private const val DNS_REFRESH_INTERVAL_MS = 3_000L

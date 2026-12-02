@@ -72,6 +72,15 @@ class MainActivity : Activity() {
     private val mounts by lazy { MountStore(this) }
     private var speechBridge: SpeechBridge? = null
 
+    /**
+     * Capability token for the speech bridge. addJavascriptInterface exposes the
+     * object to every frame, so an external iframe could otherwise call it
+     * directly. Only the injected main-document shim learns this value; a
+     * cross-origin frame cannot read it.
+     */
+    private val speechToken: String =
+        java.util.UUID.randomUUID().toString().replace("-", "")
+
     @Volatile
     private var loaded = false
 
@@ -353,7 +362,7 @@ class MainActivity : Activity() {
      * practice this happens while configuring the view.
      */
     private fun ensureSpeechBridge(): SpeechBridge =
-        speechBridge ?: SpeechBridge(this) { webView }.also { speechBridge = it }
+        speechBridge ?: SpeechBridge(this, { speechToken }) { webView }.also { speechBridge = it }
 
     /**
      * SpeechRecognizer needs RECORD_AUDIO even though dictation never calls
@@ -445,7 +454,11 @@ class MainActivity : Activity() {
 
     private fun pickMountFolder() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
         }
         val opened = runCatching { startActivityForResult(intent, REQUEST_MOUNT_TREE) }.isSuccess
         if (!opened) toast(R.string.mount_no_picker)
@@ -954,7 +967,7 @@ class MainActivity : Activity() {
                 val url = currentUrl ?: return
                 loadRetries++
                 view.postDelayed(
-                    { if (currentUrl == url) webView.loadUrl("$url/") },
+                    { if (currentUrl == url) view.loadUrl("$url/") },
                     600L * loadRetries
                 )
             }
@@ -971,6 +984,12 @@ class MainActivity : Activity() {
              * runtime permission was granted.
              */
             override fun onPermissionRequest(request: PermissionRequest) {
+                // Only the runtime page may use the microphone. A third-party
+                // iframe inside it must not inherit the grant.
+                if (!isRuntimeOrigin(request.origin)) {
+                    request.deny()
+                    return
+                }
                 if (!request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
                     request.deny()
                     return
@@ -1013,9 +1032,60 @@ class MainActivity : Activity() {
         return text.substring(0, end) + insertion + text.substring(end)
     }
 
+    /**
+     * True only for the loopback origin the runtime currently serves. Used to
+     * keep microphone grants and other privileged calls away from third-party
+     * frames.
+     */
+    private fun isRuntimeOrigin(origin: Uri?): Boolean {
+        if (origin == null) return false
+        val current = currentUrl?.let { Uri.parse(it) } ?: return false
+        val scheme = origin.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = origin.host ?: return false
+        if (host != "127.0.0.1" && host != "localhost") return false
+        val currentHost = current.host ?: return false
+        if (currentHost != "127.0.0.1" && currentHost != "localhost") return false
+        val currentPort = if (current.port != -1) current.port else 80
+        val originPort = if (origin.port != -1) origin.port else 80
+        return currentPort == originPort
+    }
+
+    /**
+     * Adds a nonce to the script directives of a Content-Security-Policy so the
+     * inline speech shim is allowed. Without this a future `script-src` policy
+     * would silently block the shim (the page-level fallback still runs, but
+     * too late for the UI's feature detection).
+     */
+    private fun cspWithNonce(policy: String, nonce: String): String {
+        val token = "'nonce-$nonce'"
+        return policy.split(',').joinToString(",") { part ->
+            val directives = part.split(';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toMutableList()
+            val scriptDirectives = setOf("script-src", "script-src-elem", "default-src")
+            var touched = false
+            for (index in directives.indices) {
+                val name = directives[index].substringBefore(' ').lowercase(Locale.ROOT)
+                if (name in scriptDirectives) {
+                    directives[index] = directives[index] + " " + token
+                    touched = true
+                }
+            }
+            if (!touched) directives += "script-src $token"
+            directives.joinToString("; ")
+        }
+    }
+
     /** Reads the injected shim once; it is small and must stay identical everywhere. */
     private fun speechShim(): String? = runCatching {
-        assets.open("speech-shim.js").use { it.readBytes() }.toString(StandardCharsets.UTF_8)
+        val body = assets.open("speech-shim.js").use {
+            it.readBytes().toString(StandardCharsets.UTF_8)
+        }
+        // The token is part of the document, not the bridge, so only scripts
+        // running in the runtime page can pass the bridge's capability check.
+        "window.__ocMobileSpeechToken=\"$speechToken\";\n$body"
     }.getOrNull()
 
     /** Second chance for pages where the main-document interception was skipped. */
@@ -1082,7 +1152,10 @@ class MainActivity : Activity() {
             if (body.size >= 2 && body[0] == 0x1f.toByte() && body[1] == 0x8b.toByte()) return null
 
             val html = body.toString(StandardCharsets.UTF_8)
-            val tag = "<script>$script</script>"
+            // A nonce keeps the inline shim compatible with a CSP that allows
+            // only scripts with a nonce or a hash.
+            val nonce = java.util.UUID.randomUUID().toString().replace("-", "")
+            val tag = "<script nonce=\"$nonce\">$script</script>"
             val injected = when {
                 SPEECH_HEAD_TAG.containsMatchIn(html) ->
                     insertAfterFirst(html, SPEECH_HEAD_TAG, tag)
@@ -1096,7 +1169,11 @@ class MainActivity : Activity() {
                 if (name == null || values.isNullOrEmpty()) return@forEach
                 val lower = name.lowercase(Locale.ROOT)
                 if (lower in DROPPED_RESPONSE_HEADERS) return@forEach
-                responseHeaders[name] = values.joinToString(", ")
+                responseHeaders[name] = if (lower == "content-security-policy") {
+                    cspWithNonce(values.joinToString(", "), nonce)
+                } else {
+                    values.joinToString(", ")
+                }
             }
             WebResourceResponse(
                 "text/html",
@@ -1213,6 +1290,16 @@ class MainActivity : Activity() {
         if (requestCode == REQUEST_MOUNT_TREE) {
             val uri = data?.data
             if (resultCode != RESULT_OK || uri == null) return
+            // Keep the SAF grant across restarts. The bind mount still uses the
+            // raw path, but a persisted grant stops the provider from revoking
+            // access to a secondary volume after a reboot.
+            val granted = data.flags and (
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            if (granted != 0) {
+                runCatching { contentResolver.takePersistableUriPermission(uri, granted) }
+                    .onFailure { Log.w(TAG, "could not persist mount permission", it) }
+            }
             val path = treePath(uri)
             if (path == null) {
                 toast(R.string.mount_path_failed)

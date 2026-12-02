@@ -34,9 +34,13 @@ import java.util.Locale
  */
 class SpeechBridge(
     private val activity: MainActivity,
+    private val tokenProvider: () -> String,
     private val webView: () -> WebView
 ) {
     private val main = Handler(Looper.getMainLooper())
+
+    /** addJavascriptInterface is visible to every frame; require the page token. */
+    private fun allowed(token: String?): Boolean = token != null && token == tokenProvider()
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -103,7 +107,8 @@ class SpeechBridge(
     // ---- exposed to JavaScript ----
 
     @JavascriptInterface
-    fun startRecognition(id: String, lang: String) {
+    fun startRecognition(id: String, lang: String, token: String) {
+        if (!allowed(token)) return
         main.post {
             if (destroyed) return@post
             if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
@@ -206,7 +211,8 @@ class SpeechBridge(
     }
 
     @JavascriptInterface
-    fun stopRecognition(id: String) {
+    fun stopRecognition(id: String, token: String) {
+        if (!allowed(token)) return
         main.post {
             if (recognitionId != id) return@post
             recognizer?.stopListening()
@@ -214,7 +220,8 @@ class SpeechBridge(
     }
 
     @JavascriptInterface
-    fun abortRecognition(id: String) {
+    fun abortRecognition(id: String, token: String) {
+        if (!allowed(token)) return
         main.post {
             if (recognitionId != id) return@post
             finishRecognition(id)
@@ -222,7 +229,8 @@ class SpeechBridge(
     }
 
     @JavascriptInterface
-    fun speak(options: String) {
+    fun speak(options: String, token: String) {
+        if (!allowed(token)) return
         val opts = runCatching { JSONObject(options) }.getOrDefault(JSONObject())
         val id = opts.optString("id", "").ifBlank { "ocm-${System.nanoTime()}" }
         val text = opts.optString("text", "")
@@ -275,7 +283,8 @@ class SpeechBridge(
     }
 
     @JavascriptInterface
-    fun cancelSpeech(id: String) {
+    fun cancelSpeech(id: String, token: String) {
+        if (!allowed(token)) return
         main.post {
             pendingSpeechChunks = 0
             val active = currentUtteranceId
@@ -291,13 +300,18 @@ class SpeechBridge(
     // TextToSpeech has no real pause/resume. The UI only passes these to keep
     // its own audio focus token quiet, so accepting them is enough.
     @JavascriptInterface
-    fun pauseSpeech() = Unit
+    fun pauseSpeech(token: String) {
+        if (!allowed(token)) return
+    }
 
     @JavascriptInterface
-    fun resumeSpeech() = Unit
+    fun resumeSpeech(token: String) {
+        if (!allowed(token)) return
+    }
 
     @JavascriptInterface
-    fun getVoices(): String = voices.toString()
+    fun getVoices(token: String): String =
+        if (allowed(token)) voices.toString() else "[]"
 
     fun destroy() {
         destroyed = true

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.os.StatFs
 import java.io.File
 import java.io.FilterInputStream
+import java.nio.file.Files
 import java.util.concurrent.CancellationException
 
 /**
@@ -68,24 +69,11 @@ class RuntimeInstaller(private val context: Context) {
         }
 
         runtimeDir.mkdirs()
-        // The old rootfs is about to be deleted: rescue anything the user
-        // created inside it into the persistent home first.
-        migrateLegacyHome(onProgress)
-        if (isCancelled()) throw CancellationException("runtime install cancelled")
-        // A partial extraction from a previous failed launch must not be reused.
-        if (rootfsDir.exists()) {
-            // Some FUSE-backed filesystems report "directory not empty" on the
-            // first pass; a second recursive delete usually wins.
-            var deleted = rootfsDir.deleteRecursively()
-            if (!deleted) deleted = rootfsDir.deleteRecursively()
-            if (!deleted || rootfsDir.exists()) {
-                throw IllegalStateException("无法清理旧的运行时目录：${rootfsDir.absolutePath}")
-            }
-        }
-        rootfsDir.mkdirs()
 
         val assetSize = runCatching { context.assets.openFd(ASSET_RUNTIME).use { it.length } }
             .getOrDefault(0L)
+        // Check space before deleting the old rootfs: a failed upgrade must not
+        // leave the user with neither the old runtime nor the new one.
         // The xz payload expands to roughly 4x its size; the extra margin covers
         // the APK itself, logs and the persistent home next to the rootfs.
         val needed = if (assetSize > 0) assetSize * SPACE_MULTIPLIER else DEFAULT_NEEDED_BYTES
@@ -95,6 +83,29 @@ class RuntimeInstaller(private val context: Context) {
                 "存储空间不足：需要约 ${needed / 1024 / 1024} MB，可用 ${free / 1024 / 1024} MB"
             )
         }
+
+        // The old rootfs is about to be deleted: rescue anything the user
+        // created inside it into the persistent home first. If that fails, keep
+        // the old runtime instead of deleting data that could not be copied.
+        val migrated = migrateLegacyHome(onProgress)
+        if (migrated > 0) {
+            throw IllegalStateException(
+                "有 $migrated 个旧文件未能迁移到持久目录，已保留旧运行时；请检查 files/home 后重试"
+            )
+        }
+        if (isCancelled()) throw CancellationException("runtime install cancelled")
+        // A partial extraction from a previous failed launch must not be reused.
+        if (rootfsDir.exists()) {
+            // Some FUSE-backed filesystems report "directory not empty" on the
+            // first pass; a second recursive delete usually wins. Never follow
+            // symlinks: a rootfs link to /sdcard must not delete the phone.
+            var deleted = FileTree.deleteNoFollow(rootfsDir)
+            if (!deleted) deleted = FileTree.deleteNoFollow(rootfsDir)
+            if (!deleted || rootfsDir.exists()) {
+                throw IllegalStateException("无法清理旧的运行时目录：${rootfsDir.absolutePath}")
+            }
+        }
+        rootfsDir.mkdirs()
 
         onProgress("正在解压内置运行时（首次启动，约需 1–3 分钟）…")
         var consumed = 0L
@@ -170,9 +181,9 @@ class RuntimeInstaller(private val context: Context) {
      * was copied, so a failed merge is retried on the next start instead of
      * looking complete while files are missing.
      */
-    private fun migrateLegacyHome(onProgress: (String) -> Unit) {
+    private fun migrateLegacyHome(onProgress: (String) -> Unit): Int {
         val marker = File(homeDir, HOME_MARKER)
-        if (marker.isFile) return
+        if (marker.isFile) return 0
         if (File(rootfsDir, "root").isDirectory && homeDir.list()?.isNotEmpty() == true) {
             onProgress("正在把旧版数据迁移到持久目录…")
         }
@@ -182,6 +193,7 @@ class RuntimeInstaller(private val context: Context) {
         } else {
             onProgress("有 $failures 个文件未能迁移，下次启动会重试")
         }
+        return failures
     }
 
     /**
@@ -217,6 +229,9 @@ class RuntimeInstaller(private val context: Context) {
     private fun preserveHome(): Int {
         val imageRoot = File(rootfsDir, "root")
         if (!imageRoot.isDirectory) return 0
+        // A symlinked /root would make the migration read files outside the
+        // rootfs; only a real directory is safe to merge.
+        if (Files.isSymbolicLink(imageRoot.toPath())) return 0
         homeDir.mkdirs()
         var failures = 0
         imageRoot.listFiles()?.forEach { source ->
@@ -227,6 +242,12 @@ class RuntimeInstaller(private val context: Context) {
     }
 
     private fun mergeInto(source: File, target: File): Int {
+        // Never follow a symlink out of the rootfs: a link in the image's
+        // /root could otherwise make the migration read host files.
+        if (Files.isSymbolicLink(source.toPath())) return 0
+        // The persistent home is writable by the guest, so it can contain
+        // links too; writing through one would escape the migration target.
+        if (Files.isSymbolicLink(target.toPath())) return 0
         if (source.isDirectory) {
             if (target.exists() && !target.isDirectory) return 1
             if (!target.exists() && !target.mkdirs()) return 1

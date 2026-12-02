@@ -3,6 +3,42 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 安全
+
+- 解压器把归档里的绝对符号链接改写成 rootfs 内的相对链接，不再创建指向宿主
+  `/sdcard` 等真实路径的链接；清理旧 rootfs 时改用不跟随符号链接的遍历，避免
+  “先放链接、升级时删除用户存储”。
+- 运行时升级/重解压前先结束上一进程遗留的 proot；结束孤儿后等待端口释放，仍被
+  占用就换端口，避免新实例绑定失败直到超时。
+- 发布工作流会校验 `versionCode` 相对上一个 Release 必须递增，并核对 APK 内的
+  `versionName`/`versionCode` 与 `version.properties` 一致。
+- WebView 的麦克风授权校验请求来源，只允许当前回环运行时端口；注入语音兼容层时
+  为内联脚本生成 CSP nonce，未来启用 `script-src` 也不会被拦截。语音桥接对象还要求
+  页面能力令牌，外部 iframe 无法直接调用。
+- 运行时 UI 密码改为通过环境变量传给 `openchamber serve`，不再出现在 guest 进程
+  的命令行里。
+
+### 修复
+
+- 复用遗留 proot 后启动存活监控；它退出时状态会变为错误并允许重试，而不是一直
+  停留在“已就绪”。
+- 存储权限被撤销后清理非空的旧 `/sdcard` 挂载点，guest 不再看到写入会落回私有
+  目录的陈旧存储。
+- SAF 目录选择会持久化 URI 权限；失效或不可写的磁盘映射在启动时跳过，不再 bind
+  一个必然失败的路径。
+- 重新解压前先检查剩余空间，空间不足时保留仍可用的旧运行时；旧 `/root` 迁移失败
+  也会中止升级，不再删除未能复制的数据。
+- 启动流程异常退出时清理已启动的 proot；`onReceivedError` 使用回调中的 WebView。
+- 悬浮菜单快速关闭再打开时不再被旧的淡出回调隐藏。
+- `Prefs` 的写入改用 `apply()`，不再在主线程同步落盘。
+
+### 测试
+
+- 新增 `scripts/check-extractor.sh`：验证绝对链接改写、路径穿越拒绝与不跟随链接
+  的删除；`scripts/build-apk.sh` 在编译前自动运行。
+
 ## [0.1.1] - 2026-12-01
 
 ### 安全

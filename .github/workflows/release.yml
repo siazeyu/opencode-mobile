@@ -40,6 +40,9 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Tags are needed to read the versionCode of the previous release.
+          fetch-depth: 0
 
       - name: Read the version
         id: version
@@ -68,6 +71,47 @@ jobs:
           else
             echo "$TAG is not published yet; building it."
             echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # An APK whose versionCode did not increase cannot be installed over the
+      # published one. Catching it here avoids burning an hour and publishing an
+      # uninstallable build.
+      - name: versionCode must increase
+        if: steps.check.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          CODE="$(sed -n 's/^versionCode=//p' version.properties | tr -d '[:space:]')"
+          case "$CODE" in
+            ''|*[!0-9]*)
+              echo "::error::version.properties has no numeric versionCode"
+              exit 1
+              ;;
+          esac
+          PREV_TAG="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous release; versionCode $CODE is the first."
+            exit 0
+          fi
+          if [ "$PREV_TAG" = "$TAG" ]; then
+            # Only reachable on a manual dry run of an already published
+            # version; there is no new build to compare.
+            echo "$TAG is the latest release; skipping the versionCode check."
+            exit 0
+          fi
+          PREV_CODE="$(git show "$PREV_TAG:version.properties" 2>/dev/null \
+            | sed -n 's/^versionCode=//p' | tr -d '[:space:]')"
+          case "$PREV_CODE" in
+            ''|*[!0-9]*)
+              echo "::warning::Could not read versionCode from $PREV_TAG; skipping the check."
+              exit 0
+              ;;
+          esac
+          echo "Previous release $PREV_TAG has versionCode $PREV_CODE, this build has $CODE."
+          if [ "$CODE" -le "$PREV_CODE" ]; then
+            echo "::error::versionCode must increase (got $CODE, previous $PREV_CODE). Installed users cannot upgrade."
+            exit 1
           fi
 
   release:
@@ -123,9 +167,18 @@ jobs:
       - name: Verify and checksum
         run: |
           APK=build/opencode-mobile-release.apk
-          aapt dump badging "$APK" | grep -E '^package:|^native-code:'
-          if aapt dump badging "$APK" | grep -q application-debuggable; then
+          BADGING="$(aapt dump badging "$APK")"
+          echo "$BADGING" | grep -E '^package:|^native-code:'
+          if echo "$BADGING" | grep -q application-debuggable; then
             echo "::error::$APK is debuggable"
+            exit 1
+          fi
+          EXPECTED_CODE="$(sed -n 's/^versionCode=//p' version.properties | tr -d '[:space:]')"
+          EXPECTED_NAME="$(sed -n 's/^versionName=//p' version.properties | tr -d '[:space:]')"
+          ACTUAL_CODE="$(echo "$BADGING" | sed -n "s/^package:.* versionCode='\([0-9]*\)'.*/\1/p")"
+          ACTUAL_NAME="$(echo "$BADGING" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p")"
+          if [ "$ACTUAL_CODE" != "$EXPECTED_CODE" ] || [ "$ACTUAL_NAME" != "$EXPECTED_NAME" ]; then
+            echo "::error::APK version $ACTUAL_NAME ($ACTUAL_CODE) does not match version.properties $EXPECTED_NAME ($EXPECTED_CODE)"
             exit 1
           fi
           ( cd build && sha256sum opencode-mobile-release.apk > SHA256SUMS && cat SHA256SUMS )

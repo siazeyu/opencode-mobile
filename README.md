@@ -198,6 +198,8 @@ Kotlin → `d8`（R8 的 dexer）打包 Kotlin 标准库、`commons-compress`、
 发布由 `.github/workflows/release.yml` 完成。推送 `main` 后，工作流先读取
 `version.properties`：若 `v<versionName>` 还不存在，就在 arm64 runner 上重建运行时、
 构建签名 APK 并创建 Release；版本号没变时只跑一个几秒的检查，不会重复构建。
+发布前还会用 `gh` 读取上一个 Release 的 `versionCode`，要求本次严格递增，并核对
+APK 内的 `versionName`/`versionCode` 与 `version.properties` 一致。
 
 所以发版只需要：
 
@@ -334,9 +336,13 @@ WebView 回到底时按返回键：
   网页不能借此触发任意 Intent；
 * 密码为 32 字节随机 Base64URL，端口为随机高端口，均存在 App 私有 SharedPreferences；
 * `network_security_config` 只对 `127.0.0.1` / `localhost` 放行明文，**不信任用户 CA**；
-* 解压器拒绝 `..` 路径、越界硬链接，以及解析后落在 rootfs 之外的软链接；
+* 解压器拒绝 `..` 路径、越界硬链接，以及解析后落在 rootfs 之外的软链接；归档中的
+  绝对软链接会改写成 rootfs 内的相对链接，清理旧运行时也不会跟随软链接删除目标；
+* 发布工作流要求 `versionCode` 严格递增，并核对 APK 的版本与 `version.properties`
+  一致，避免发布无法覆盖安装的包；
 * 发布包 `android:debuggable="false"`，关闭 WebView 远程调试；只有 `--debug` 包可 `run-as`；
-* 麦克风权限只在网页真的请求 `getUserMedia` 时才申请，拒绝后网页降级为无听写；
+* 麦克风权限只在网页真的请求 `getUserMedia` 时才申请，并且只授予当前回环运行时
+  端口；第三方 iframe 不能借用该权限，语音桥接对象也要求主文档注入的能力令牌；
 * 不实现 SSH、文件服务器、能力服务器等对外服务；
 * 无遥测、无 Crashlytics、无广告、无内购。
 

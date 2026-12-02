@@ -15,6 +15,12 @@
   if (!bridge) return;
   window.__ocMobileSpeechInstalled = true;
 
+  // The native bridge rejects calls without this per-page token. An external
+  // iframe cannot read the token from the runtime document (cross-origin).
+  function bridgeToken() {
+    return window.__ocMobileSpeechToken || '';
+  }
+
   function makeEvent(type, extra) {
     var event = { type: type, target: null };
     if (extra) {
@@ -74,7 +80,7 @@
     this._id = makeId('rec');
     currentRecognition = this;
     try {
-      bridge.startRecognition(this._id, this.lang || 'en-US');
+      bridge.startRecognition(this._id, this.lang || 'en-US', bridgeToken());
     } catch (error) {
       this._started = false;
       currentRecognition = null;
@@ -84,13 +90,13 @@
   };
 
   SpeechRecognition.prototype.stop = function () {
-    if (currentRecognition === this && this._id) bridge.stopRecognition(this._id);
+    if (currentRecognition === this && this._id) bridge.stopRecognition(this._id, bridgeToken());
   };
 
   SpeechRecognition.prototype.abort = function () {
     if (currentRecognition !== this) return;
     var id = this._id;
-    bridge.abortRecognition(id);
+    bridge.abortRecognition(id, bridgeToken());
     currentRecognition = null;
     this._started = false;
     fire(this, 'onend', makeEvent('end'));
@@ -144,7 +150,7 @@
       voiceName: voice ? (voice.name || voice.voiceURI || null) : null
     };
     try {
-      bridge.speak(JSON.stringify(options));
+      bridge.speak(JSON.stringify(options), bridgeToken());
     } catch (error) {
       this.speaking = false;
       if (currentUtterance === utterance) currentUtterance = null;
@@ -157,7 +163,7 @@
     var utterance = currentUtterance;
     currentUtterance = null;
     this.speaking = false;
-    bridge.cancelSpeech(utterance && utterance._id ? utterance._id : '');
+    bridge.cancelSpeech(utterance && utterance._id ? utterance._id : '', bridgeToken());
     // Report the end now; the native acknowledgement for this id is ignored
     // once a newer utterance has taken over.
     if (utterance) fire(utterance, 'onend', makeEvent('end'));
@@ -165,12 +171,12 @@
 
   SpeechSynthesis.prototype.pause = function () {
     this.paused = true;
-    bridge.pauseSpeech();
+    bridge.pauseSpeech(bridgeToken());
   };
 
   SpeechSynthesis.prototype.resume = function () {
     this.paused = false;
-    bridge.resumeSpeech();
+    bridge.resumeSpeech(bridgeToken());
   };
 
   SpeechSynthesis.prototype.addEventListener = function (type, listener) {
@@ -302,5 +308,5 @@
   defineGlobal('SpeechSynthesisUtterance', SpeechSynthesisUtterance);
   defineGlobal('speechSynthesis', synthesis);
 
-  callbacks.onVoicesChanged(bridge.getVoices());
+  callbacks.onVoicesChanged(bridge.getVoices(bridgeToken()));
 })();

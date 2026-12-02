@@ -138,7 +138,8 @@ zipalign -p 4 / apksigner
   本项目固定在 **1.25.0**（自包含）。症状是启动即崩：
   `Failed resolution of: Lorg/apache/commons/io/input/CountingInputStream`。
   `build-apk.sh` 在打包后会检查 `classes.dex` 里是否出现 `Lorg/apache/commons/io`，
-  出现就构建失败。升级前务必用 `MainKt` 式的宿主测试跑一遍。
+  出现就构建失败。升级前请运行 `scripts/check-extractor.sh`（`build-apk.sh` 也会
+  自动执行）确认解压器的包含性规则没有回退。
 * `aapt` 仍要求 `AndroidManifest.xml` 里有 `package=`，而 AGP 8 不允许源码里写。
   `build-apk.sh` 只在临时副本里注入 `<manifest package="dev.opencode.mobile">`。
 * 运行时归档是确定性打包的，但 APK 本身仍会受 zip 条目时间戳与签名影响，**不保证
@@ -235,13 +236,15 @@ Android 只允许同签名的 APK 覆盖安装。签名不同会直接失败，�
 3. `RuntimeInstaller.ensure()`：
    * 保证 `files/home` 与挂载点存在，必要时一次性迁移旧 rootfs 里的 `/root`（见 5.3）；
    * 已存在 `.ready` 且内容等于 `assets/runtime-version.txt`（sha256）→ 跳过；
-   * 否则流式解压 assets（xz 解压 + tar 提取，路径穿越校验、软/硬链接支持）；
+   * 否则流式解压 assets（xz 解压 + tar 提取，路径穿越校验、软/硬链接支持；绝对
+     软链接会改写成 rootfs 内的相对链接，清理旧 rootfs 时也不跟随链接）；
    * 用 `ConnectivityManager` 里真实的 DNS 写 `etc/resolv.conf`（每次启动都刷新，
      切换 Wi-Fi/移动网络后 DNS 会变）；
 4. 端口若已被占用：先 `GET /health` 判断是不是自己（响应里有 `openchamberVersion`），
    不是就换一个随机端口，避免撞上别的 App 的回环服务；
 5. `ProotLauncher` 启动 proot，`/usr/local/bin/oc-runtime` 执行
-   `openchamber serve --foreground --host 127.0.0.1 --port <port> --ui-password=<random>`；
+   `openchamber serve --foreground --host 127.0.0.1 --port <port>`，UI 密码通过
+   `OPENCHAMBER_UI_PASSWORD` 环境变量传入，不出现在命令行；
 6. 服务轮询 `127.0.0.1:<port>`，通了就进入 `READY`；
 7. Activity 收到 `READY` → 后台线程 `POST /auth/session`，把 `Set-Cookie` 写进
    `CookieManager`（在 UI 线程），再 `loadUrl`；

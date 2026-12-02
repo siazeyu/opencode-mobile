@@ -341,11 +341,13 @@ if [ -d /root/storage ]; then
 fi
 
 cd "$WORKSPACE"
-exec openchamber serve \
+# Pass the UI password through the environment instead of argv: a command line
+# is visible to every process in the guest, while /proc/<pid>/environ is only
+# readable by the same uid (still not a sandbox, but a smaller surface).
+exec env OPENCHAMBER_UI_PASSWORD="$PASSWORD" openchamber serve \
   --foreground \
   --host 127.0.0.1 \
-  --port "$PORT" \
-  --ui-password="$PASSWORD"
+  --port "$PORT"
 SH
 chmod 755 "$ROOTFS/usr/local/bin/oc-runtime"
 

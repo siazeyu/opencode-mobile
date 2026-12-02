@@ -66,17 +66,20 @@ object TarExtractor {
         }
 
         /**
-         * Absolute symlink targets in the archive are guest paths (`/opt/...`).
-         * Interpret them relative to the extraction root so a hostile link to
-         * `/data` does not pass as "inside" while really pointing at host /data.
+         * Resolves a symlink target the way the guest will see it. Absolute
+         * targets (`/opt/...`) are guest paths, so they are mapped under the
+         * extraction root; anything that leaves the root is rejected.
          */
-        fun symlinkStaysInGuest(target: Path, linkName: String): Boolean {
+        fun resolveLink(target: Path, linkName: String): Path {
             val resolved = if (linkName.startsWith("/")) {
                 root.resolve(linkName.trimStart('/')).normalize()
             } else {
                 (target.parent ?: root).resolve(linkName).normalize()
             }
-            return resolved.startsWith(root)
+            if (!resolved.startsWith(root)) {
+                throw SecurityException("Blocked symlink target: $linkName")
+            }
+            return resolved
         }
 
         fun ensureDir(path: Path) {
@@ -128,25 +131,42 @@ object TarExtractor {
                                 }
 
                                 entry.isSymbolicLink -> {
-                                    if (!symlinkStaysInGuest(target, entry.linkName)) {
-                                        throw SecurityException(
-                                            "Blocked symlink target: ${entry.linkName}"
-                                        )
-                                    }
+                                    val resolved = resolveLink(target, entry.linkName)
                                     verifyParent(target)
                                     target.parent?.let { ensureDir(it) }
                                     createdDirs.remove(target)
                                     runCatching { Files.deleteIfExists(target) }
+                                    // Store absolute guest links as relative links from
+                                    // the link's own directory. The guest resolves them
+                                    // identically, but a host-side tool (delete, copy,
+                                    // find) can no longer follow them out of the rootfs.
+                                    val storedTarget = if (entry.linkName.startsWith("/")) {
+                                        val parent = runCatching {
+                                            (target.parent ?: root).toRealPath()
+                                        }.getOrElse { target.parent ?: root }
+                                        // Compare against the real root: the
+                                        // app's files dir itself may contain a
+                                        // symlink on some devices.
+                                        val resolvedReal = rootReal
+                                            .resolve(entry.linkName.trimStart('/'))
+                                            .normalize()
+                                        val relative = parent.relativize(resolvedReal)
+                                        if (relative.toString().isEmpty()) Paths.get(".") else relative
+                                    } else {
+                                        Paths.get(entry.linkName)
+                                    }
                                     // NIO symlinks are supported on Android 8+, but
                                     // fall back to toybox if the filesystem refuses.
                                     runCatching {
-                                        Files.createSymbolicLink(target, Paths.get(entry.linkName))
+                                        Files.createSymbolicLink(target, storedTarget)
                                     }.onFailure {
                                         runCatching {
-                                            ProcessBuilder("/system/bin/ln", "-s", entry.linkName, target.toString())
-                                                .redirectErrorStream(true)
-                                                .start()
-                                                .waitFor()
+                                            ProcessBuilder(
+                                                "/system/bin/ln",
+                                                "-s",
+                                                storedTarget.toString(),
+                                                target.toString()
+                                            ).redirectErrorStream(true).start().waitFor()
                                         }
                                     }
                                 }

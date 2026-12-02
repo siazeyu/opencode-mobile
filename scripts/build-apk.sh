@@ -146,6 +146,11 @@ if [ ! -x "$KOTLINC" ]; then
   KOTLINC_CMD=(bash "$KOTLINC")
 fi
 
+# Containment rules are cheap to verify and expensive to get wrong: a hostile
+# or accidental archive entry must not escape the rootfs or delete user data.
+log "check: tar extractor containment"
+KOTLINC="$KOTLINC" bash scripts/check-extractor.sh
+
 rm -rf "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg"
 mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg" "$BUILD/manifest"
 

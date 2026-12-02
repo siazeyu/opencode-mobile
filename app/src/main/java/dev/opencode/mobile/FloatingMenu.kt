@@ -103,7 +103,8 @@ class FloatingMenu(
         scrim?.let { root.removeView(it) }
         scrim = null
         menu.animate().alpha(0f).setDuration(120).withEndAction {
-            menu.visibility = View.GONE
+            // open() may have run during the fade; only hide if still closed.
+            if (!isOpen) menu.visibility = View.GONE
         }.start()
     }
 
@@ -159,6 +160,7 @@ class FloatingMenu(
         )
         scrim = scrimView
 
+        menu.animate().cancel()
         menu.visibility = View.VISIBLE
         menu.alpha = 0f
         menu.post {

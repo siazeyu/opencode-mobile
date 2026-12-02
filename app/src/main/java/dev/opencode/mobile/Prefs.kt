@@ -25,11 +25,11 @@ class Prefs(context: Context) {
             // A random high port keeps us away from other apps that may also be
             // listening on 127.0.0.1 (loopback is shared on Android).
             val generated = 30000 + SecureRandom().nextInt(15000)
-            sp.edit().putInt(KEY_PORT, generated).commit()
+            sp.edit().putInt(KEY_PORT, generated).apply()
             generated
         }
         set(value) = synchronized(LOCK) {
-            sp.edit().putInt(KEY_PORT, value).commit()
+            sp.edit().putInt(KEY_PORT, value).apply()
         }
 
     var password: String
@@ -38,11 +38,11 @@ class Prefs(context: Context) {
             if (!existing.isNullOrBlank()) return@synchronized existing
             val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val generated = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-            sp.edit().putString(KEY_PASSWORD, generated).commit()
+            sp.edit().putString(KEY_PASSWORD, generated).apply()
             generated
         }
         set(value) = synchronized(LOCK) {
-            sp.edit().putString(KEY_PASSWORD, value).commit()
+            sp.edit().putString(KEY_PASSWORD, value).apply()
         }
 
     /** Set once the storage permission dialog has been shown. */

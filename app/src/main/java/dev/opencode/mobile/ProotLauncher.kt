@@ -56,11 +56,13 @@ class ProotLauncher(private val context: Context) {
             storageDir.mkdirs()
             File(rootfs, "root/storage").mkdirs()
             args += listOf("-b", "${shared.absolutePath}:/root/storage")
-        } else if (storageDir.isDirectory && storageDir.list()?.isEmpty() == true) {
+        } else {
             // Leftover mount point from an install that had the permission.
             // oc-runtime links /sdcard whenever /root/storage exists, so remove
-            // it instead of exposing an empty directory to the guest.
-            storageDir.delete()
+            // it instead of exposing an empty (or stale private) directory to
+            // the guest. Files written there after a revoke are not the real SD
+            // card; keeping them would make the guest believe storage works.
+            if (storageDir.exists()) FileTree.deleteNoFollow(storageDir)
         }
 
         // User-defined folders, always under /root/disks/<name>. The mount
@@ -68,7 +70,10 @@ class ProotLauncher(private val context: Context) {
         // so proot can resolve the destination whichever view it looks at.
         MountStore(context).all().forEach { mount ->
             val host = File(mount.hostPath)
-            if (!host.isDirectory) return@forEach
+            // A persisted mapping can outlive the permission or the SD card.
+            // Binding a missing/read-only path makes the guest see a directory
+            // whose writes fail deep inside a tool; skip it instead.
+            if (!host.isDirectory || !host.canRead() || !host.canWrite()) return@forEach
             File(home, "disks/${mount.name}").mkdirs()
             File(rootfs, "root/disks/${mount.name}").mkdirs()
             args += listOf("-b", "${host.absolutePath}:${mount.guestPath}")
