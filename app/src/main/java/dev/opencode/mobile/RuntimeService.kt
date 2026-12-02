@@ -25,6 +25,7 @@ import java.net.URL
 import java.security.SecureRandom
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Owns the guest runtime process (proot + Ubuntu + OpenChamber).
@@ -53,6 +54,21 @@ class RuntimeService : Service() {
 
     @Volatile
     private var destroyed = false
+
+    /**
+     * Bumped for every start and stop. A worker or orphan monitor captures the
+     * value it was created with and exits once it changes, so a restart cannot
+     * leave an old monitor reporting the previous runtime as stopped.
+     */
+    private val generation = AtomicInteger(0)
+
+    /**
+     * True while the rootfs is being deleted or re-extracted. DNS refreshes are
+     * dropped during that window: writing into a tree that is being replaced
+     * would race the extractor for the same paths.
+     */
+    @Volatile
+    private var installing = false
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -96,9 +112,12 @@ class RuntimeService : Service() {
 
             ACTION_RESTART -> {
                 startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.status_starting)))
-                // Stop + join off the main thread; proot may need a moment to die.
+                // Stop + join off the main thread; proot may need a moment to
+                // die. The blocking variant waits for the old proot and any
+                // adopted orphan to disappear, otherwise the new worker could
+                // adopt the runtime that is still shutting down.
                 Thread {
-                    stopRuntime()
+                    stopRuntime(join = true)
                     startWorker(force = true)
                 }.start()
                 return START_STICKY
@@ -200,10 +219,14 @@ class RuntimeService : Service() {
 
     /** Cheap and idempotent; throttled because callbacks can fire in bursts. */
     private fun refreshGuestDns() {
+        // The rootfs is being deleted/re-extracted; writing into it now would
+        // race the extractor. ensure() refreshes the resolver itself once done.
+        if (installing) return
         val now = System.currentTimeMillis()
         if (now - lastDnsRefresh < DNS_REFRESH_INTERVAL_MS) return
         lastDnsRefresh = now
         Thread {
+            if (installing) return@Thread
             runCatching { RuntimeInstaller(this).refreshNetwork() }
         }.apply { isDaemon = true }.start()
     }
@@ -211,6 +234,11 @@ class RuntimeService : Service() {
     private fun startWorker(force: Boolean = false) {
         synchronized(this) {
             if (destroyed) return
+            // An adopted runtime has no worker thread; its monitor owns the
+            // lifecycle. Starting another worker would adopt it a second time
+            // and stack monitor threads. A forced restart clears orphanPid in
+            // stopRuntime() before it gets here.
+            if (!force && orphanPid != null) return
             val current = worker
             if (current != null && current.isAlive) {
                 if (!force) return
@@ -232,6 +260,7 @@ class RuntimeService : Service() {
                 }
             }
             stopping = false
+            generation.incrementAndGet()
             worker = Thread({ runRuntime() }, "runtime-supervisor").also { it.start() }
         }
     }
@@ -247,13 +276,18 @@ class RuntimeService : Service() {
             if (!installer.isReady()) {
                 findOrphanRuntimes().forEach { terminateRuntimeProcess(it) }
             }
-            installer.ensure(
-                onProgress = { message ->
-                    RuntimeState.update(RuntimeState.Phase.INSTALLING, message)
-                    updateNotification(message)
-                },
-                isCancelled = { stopping || Thread.currentThread().isInterrupted }
-            )
+            installing = true
+            try {
+                installer.ensure(
+                    onProgress = { message ->
+                        RuntimeState.update(RuntimeState.Phase.INSTALLING, message)
+                        updateNotification(message)
+                    },
+                    isCancelled = { stopping || Thread.currentThread().isInterrupted }
+                )
+            } finally {
+                installing = false
+            }
             if (stopping) return
 
             // The resolver must follow the phone's current network.
@@ -270,14 +304,20 @@ class RuntimeService : Service() {
             if (isServerUp(port)) {
                 // Adopting requires a live proot: a bare node process whose
                 // tracer died cannot resolve guest paths and will fail later.
-                if (leftovers.isNotEmpty() && isOpenChamber(port)) {
+                // Only adopt when exactly one proot is left: with several we
+                // cannot tell which one serves the port, so kill them all and
+                // start a fresh runtime instead of monitoring the wrong pid.
+                if (leftovers.size == 1 && isOpenChamber(port)) {
                     val adopted = leftovers.first()
                     orphanPid = adopted
                     markReady(port)
-                    startOrphanMonitor(port)
+                    startOrphanMonitor(port, generation.get())
                     return
                 }
-                port = rerollPort()
+                port = rerollPort() ?: run {
+                    fail(getString(R.string.status_no_port))
+                    return
+                }
             }
             // Any other leftover would compete with the runtime started below.
             if (leftovers.isNotEmpty()) {
@@ -288,7 +328,12 @@ class RuntimeService : Service() {
                 while (System.currentTimeMillis() < until && isServerUp(port)) {
                     Thread.sleep(100)
                 }
-                if (isServerUp(port)) port = rerollPort()
+                if (isServerUp(port)) {
+                    port = rerollPort() ?: run {
+                        fail(getString(R.string.status_no_port))
+                        return
+                    }
+                }
             }
 
             RuntimeState.update(RuntimeState.Phase.STARTING, getString(R.string.status_starting))
@@ -379,8 +424,15 @@ class RuntimeService : Service() {
         releaseLocks()
     }
 
-    private fun stopRuntime() {
+    /**
+     * @param join true when a background thread is about to start a
+     *   replacement: wait for the old proot and any adopted orphan to
+     *   disappear. The default is non-blocking, so the notification's Stop
+     *   action and onDestroy() cannot stall the main thread.
+     */
+    private fun stopRuntime(join: Boolean = false) {
         stopping = true
+        generation.incrementAndGet()
         val current = worker
         if (current != null && current !== Thread.currentThread()) {
             runCatching { current.interrupt() }
@@ -388,15 +440,23 @@ class RuntimeService : Service() {
         val p = process
         process = null
         if (p != null) {
-            runCatching {
-                p.destroy()
-                if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+            runCatching { p.destroy() }
+            if (join) {
+                runCatching { if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly() }
+            } else {
+                Thread({
+                    runCatching { if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly() }
+                }, "runtime-stop").apply { isDaemon = true }.start()
             }
         }
         // An adopted runtime has no Process handle; kill it by pid.
         val adopted = orphanPid
         orphanPid = null
-        killOrphanRuntime(adopted)
+        if (join) {
+            adopted?.let { terminateRuntimeProcess(it) }
+        } else {
+            killOrphanRuntime(adopted)
+        }
     }
 
     /**
@@ -461,21 +521,30 @@ class RuntimeService : Service() {
     /**
      * An adopted proot has no [Process] handle, so nothing notices when it
      * dies. Poll the health endpoint and surface an error so the UI can retry.
+     *
+     * The monitor is bound to the generation and port it was created for: a
+     * restart bumps the generation and may pick another port, and without that
+     * check an old monitor would report the new, healthy runtime as stopped.
      */
-    private fun startOrphanMonitor(port: Int) {
+    private fun startOrphanMonitor(port: Int, generationAtStart: Int) {
         Thread({
             var misses = 0
-            while (!stopping && !destroyed) {
+            fun stillMine(): Boolean = !stopping && !destroyed &&
+                generation.get() == generationAtStart && prefs.port == port
+            while (stillMine()) {
                 try {
                     Thread.sleep(ORPHAN_MONITOR_MS)
                 } catch (e: InterruptedException) {
                     return@Thread
                 }
-                if (stopping || destroyed) return@Thread
+                if (!stillMine()) return@Thread
                 if (!isServerUp(port) || !isOpenChamber(port)) {
                     misses += 1
                     if (misses >= 3) {
-                        if (!stopping && !destroyed) {
+                        if (stillMine()) {
+                            // This monitor owns the adoption: drop the pid so a
+                            // later start does not try to stop a dead process.
+                            orphanPid = null
                             fail(getString(R.string.status_stopped))
                         }
                         return@Thread
@@ -552,7 +621,7 @@ class RuntimeService : Service() {
         }
     }.getOrDefault(false)
 
-    private fun rerollPort(): Int {
+    private fun rerollPort(): Int? {
         val current = prefs.port
         repeat(16) {
             val candidate = 30000 + SecureRandom().nextInt(15000)
@@ -561,7 +630,9 @@ class RuntimeService : Service() {
                 return candidate
             }
         }
-        return current
+        // Every candidate is occupied. Reusing the known-busy port would only
+        // turn into a startup timeout, so let the caller report the failure.
+        return null
     }
 
     private fun logFile(): File {

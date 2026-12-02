@@ -5,6 +5,7 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -157,17 +158,20 @@ object TarExtractor {
                                     }
                                     // NIO symlinks are supported on Android 8+, but
                                     // fall back to toybox if the filesystem refuses.
-                                    runCatching {
+                                    // Both failing would leave the entry missing, so
+                                    // abort instead of reporting a successful install.
+                                    val created = runCatching {
                                         Files.createSymbolicLink(target, storedTarget)
-                                    }.onFailure {
-                                        runCatching {
-                                            ProcessBuilder(
-                                                "/system/bin/ln",
-                                                "-s",
-                                                storedTarget.toString(),
-                                                target.toString()
-                                            ).redirectErrorStream(true).start().waitFor()
-                                        }
+                                    }.isSuccess || runCatching {
+                                        ProcessBuilder(
+                                            "/system/bin/ln",
+                                            "-s",
+                                            storedTarget.toString(),
+                                            target.toString()
+                                        ).redirectErrorStream(true).start().waitFor() == 0
+                                    }.getOrDefault(false)
+                                    if (!created) {
+                                        throw IOException("无法创建符号链接：${entry.name}")
                                     }
                                 }
 
@@ -190,14 +194,18 @@ object TarExtractor {
                                         throw SecurityException("Blocked hard link: ${entry.linkName}")
                                     }
                                     runCatching { Files.deleteIfExists(target) }
-                                    runCatching { Files.createLink(target, realLink) }
-                                        .onFailure {
-                                            // Some Android filesystems refuse link(2);
-                                            // a copy is an acceptable fallback.
-                                            runCatching {
-                                                Files.copy(realLink, target, StandardCopyOption.REPLACE_EXISTING)
-                                            }
-                                        }
+                                    // Some Android filesystems refuse link(2); a
+                                    // copy is an acceptable fallback. If both fail
+                                    // the file would be missing, so abort.
+                                    val linked = runCatching {
+                                        Files.createLink(target, realLink)
+                                    }.isSuccess || runCatching {
+                                        Files.copy(realLink, target, StandardCopyOption.REPLACE_EXISTING)
+                                        true
+                                    }.getOrDefault(false)
+                                    if (!linked) {
+                                        throw IOException("无法创建硬链接：${entry.name}")
+                                    }
                                 }
 
                                 else -> {
@@ -279,12 +287,22 @@ object TarExtractor {
      */
     private fun applySpecialMode(path: Path, mode: Int) {
         if ((mode and 0x600) == 0) return
-        runCatching {
+        val applied = runCatching {
             ProcessBuilder(
                 "/system/bin/chmod",
                 Integer.toOctalString(mode and 0xFFF),
                 path.toString()
-            ).redirectErrorStream(true).start().waitFor()
+            ).redirectErrorStream(true).start().waitFor() == 0
+        }.getOrDefault(false)
+        // Losing setgid/sticky does not break the runtime (applyMode already
+        // applied the rwx bits), but a silent failure should still be visible.
+        // The extractor stays Android-free (it is unit-tested on the JVM), so
+        // this goes to stderr instead of android.util.Log.
+        if (!applied) {
+            System.err.println(
+                "TarExtractor: could not apply mode " +
+                    "${Integer.toOctalString(mode and 0xFFF)} to $path"
+            )
         }
     }
 }

@@ -6,6 +6,7 @@ import android.os.StatFs
 import java.io.File
 import java.io.FilterInputStream
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CancellationException
 
 /**
@@ -281,10 +282,27 @@ class RuntimeInstaller(private val context: Context) {
 
     /** glibc reads resolv.conf on every lookup, so never expose a half-written file. */
     private fun writeAtomically(target: File, content: String) {
-        val temp = File(target.parentFile, "${target.name}.tmp")
-        temp.writeText(content)
-        if (!temp.renameTo(target)) {
-            target.writeText(content)
+        val dir = target.parentFile ?: return
+        dir.mkdirs()
+        // A fixed "<name>.tmp" would let the supervisor thread and a network
+        // callback truncate each other's file; a unique temp name keeps every
+        // write independent, and the move stays atomic on the same filesystem.
+        val temp = File.createTempFile(target.name, ".tmp", dir)
+        try {
+            temp.writeText(content)
+            try {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (e: Exception) {
+                // Some FUSE-backed volumes refuse ATOMIC_MOVE; a plain rename
+                // is still atomic there, only the fsync guarantee is weaker.
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
             temp.delete()
         }
     }

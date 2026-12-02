@@ -240,8 +240,10 @@ Android 只允许同签名的 APK 覆盖安装。签名不同会直接失败，�
      软链接会改写成 rootfs 内的相对链接，清理旧 rootfs 时也不跟随链接）；
    * 用 `ConnectivityManager` 里真实的 DNS 写 `etc/resolv.conf`（每次启动都刷新，
      切换 Wi-Fi/移动网络后 DNS 会变）；
-4. 端口若已被占用：先 `GET /health` 判断是不是自己（响应里有 `openchamberVersion`），
-   不是就换一个随机端口，避免撞上别的 App 的回环服务；
+4. 端口若已被占用：先 `GET /health` 判断是不是自己（响应里有 `openchamberVersion`）。
+   只有恰好一个遗留 proot 时才复用它并启动存活监控；有多个遗留进程时无法确定谁在
+   服务该端口，于是全部结束并换端口重新启动。监控绑定启动代际与端口，重启换端口后
+   旧监控自动退出，不会把新实例误报为“已停止”；
 5. `ProotLauncher` 启动 proot，`/usr/local/bin/oc-runtime` 执行
    `openchamber serve --foreground --host 127.0.0.1 --port <port>`，UI 密码通过
    `OPENCHAMBER_UI_PASSWORD` 环境变量传入，不出现在命令行；

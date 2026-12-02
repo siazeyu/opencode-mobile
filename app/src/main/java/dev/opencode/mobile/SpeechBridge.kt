@@ -49,6 +49,9 @@ class SpeechBridge(
     private var currentUtteranceId: String? = null
     private var pendingSpeechChunks = 0
     private var speaking = false
+    private var pendingSpeech: (() -> Unit)? = null
+    private var pendingSpeechId: String? = null
+    private var pendingSpeechWatchdog: Runnable? = null
     private var destroyed = false
     /**
      * Written on the main thread, read from the JavaScript bridge thread, so
@@ -243,42 +246,106 @@ class SpeechBridge(
         main.post {
             if (destroyed) return@post
             if (!ttsReady || tts == null) {
-                initTts()
-                emitSpeechError(id, "synthesis-unavailable")
-                forceSpeechEnd(id)
+                // The engine initializes asynchronously, so the very first
+                // utterance after page load used to fail. Queue it and start
+                // once the init callback arrives.
+                queueSpeech(id) {
+                    startUtterance(id, text, lang, rate, pitch, volume, voiceName)
+                }
                 return@post
             }
-            val engine = tts ?: return@post
-            currentUtteranceId = id
-            pendingSpeechChunks = 0
-            speaking = false
-            engine.setSpeechRate(rate.toFloat())
-            engine.setPitch(pitch.toFloat())
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                val locale = localeFromTag(lang)
-                val chosen = engine.voices?.firstOrNull { it.name == voiceName }
-                    ?: engine.voices?.firstOrNull {
-                        it.locale.language.equals(locale.language, ignoreCase = true)
-                    }
-                if (chosen != null) engine.voice = chosen else engine.setLanguage(locale)
-            }
-            val params = Bundle().apply {
-                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.toFloat())
-            }
-            val chunks = chunkText(text, TextToSpeech.getMaxSpeechInputLength() - 200)
-            var queued = 0
-            chunks.forEachIndexed { index, chunk ->
-                val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                if (engine.speak(chunk, queueMode, params, id) == TextToSpeech.SUCCESS) {
-                    queued += 1
+            startUtterance(id, text, lang, rate, pitch, volume, voiceName)
+        }
+    }
+
+    private fun startUtterance(
+        id: String,
+        text: String,
+        lang: String,
+        rate: Double,
+        pitch: Double,
+        volume: Double,
+        voiceName: String?
+    ) {
+        val engine = tts
+        if (destroyed || engine == null || !ttsReady) {
+            emitSpeechError(id, "synthesis-unavailable")
+            forceSpeechEnd(id)
+            return
+        }
+        currentUtteranceId = id
+        pendingSpeechChunks = 0
+        speaking = false
+        engine.setSpeechRate(rate.toFloat())
+        engine.setPitch(pitch.toFloat())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            val locale = localeFromTag(lang)
+            val chosen = engine.voices?.firstOrNull { it.name == voiceName }
+                ?: engine.voices?.firstOrNull {
+                    it.locale.language.equals(locale.language, ignoreCase = true)
                 }
+            if (chosen != null) engine.voice = chosen else engine.setLanguage(locale)
+        }
+        val params = Bundle().apply {
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.toFloat())
+        }
+        val chunks = chunkText(text, TextToSpeech.getMaxSpeechInputLength() - 200)
+        var queued = 0
+        chunks.forEachIndexed { index, chunk ->
+            val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            if (engine.speak(chunk, queueMode, params, id) == TextToSpeech.SUCCESS) {
+                queued += 1
             }
-            pendingSpeechChunks = queued
-            if (queued == 0) {
-                emitSpeechError(id, "synthesis-failed")
+        }
+        pendingSpeechChunks = queued
+        if (queued == 0) {
+            emitSpeechError(id, "synthesis-failed")
+            forceSpeechEnd(id)
+            currentUtteranceId = null
+        }
+    }
+
+    /**
+     * Keeps at most one utterance waiting for the engine. A newer request
+     * replaces the old one, and a watchdog settles it if the platform never
+     * calls back (a TTS engine that is installed but broken).
+     */
+    private fun queueSpeech(id: String, start: () -> Unit) {
+        clearPendingSpeech(acknowledge = true)
+        pendingSpeech = start
+        pendingSpeechId = id
+        initTts()
+        val watchdog = Runnable {
+            if (pendingSpeechId == id) {
+                pendingSpeech = null
+                pendingSpeechId = null
+                pendingSpeechWatchdog = null
+                emitSpeechError(id, "synthesis-unavailable")
                 forceSpeechEnd(id)
-                currentUtteranceId = null
             }
+        }
+        pendingSpeechWatchdog = watchdog
+        main.postDelayed(watchdog, TTS_INIT_TIMEOUT_MS)
+    }
+
+    private fun runPendingSpeech() {
+        val start = pendingSpeech ?: return
+        pendingSpeech = null
+        pendingSpeechId = null
+        pendingSpeechWatchdog?.let { main.removeCallbacks(it) }
+        pendingSpeechWatchdog = null
+        start()
+    }
+
+    private fun clearPendingSpeech(acknowledge: Boolean) {
+        pendingSpeechWatchdog?.let { main.removeCallbacks(it) }
+        pendingSpeechWatchdog = null
+        val id = pendingSpeechId
+        pendingSpeech = null
+        pendingSpeechId = null
+        if (acknowledge && id != null) {
+            emitSpeechError(id, "synthesis-cancelled")
+            forceSpeechEnd(id)
         }
     }
 
@@ -286,6 +353,15 @@ class SpeechBridge(
     fun cancelSpeech(id: String, token: String) {
         if (!allowed(token)) return
         main.post {
+            if (id.isBlank()) {
+                clearPendingSpeech(acknowledge = true)
+            } else if (id == pendingSpeechId) {
+                clearPendingSpeech(acknowledge = true)
+                return@post
+            }
+            // A stale cancel (the page already replaced this utterance) must
+            // not stop the current one or leave its promise pending.
+            if (id.isNotBlank() && id != currentUtteranceId) return@post
             pendingSpeechChunks = 0
             val active = currentUtteranceId
             speaking = false
@@ -293,7 +369,7 @@ class SpeechBridge(
             tts?.stop()
             // Always acknowledge, even if the utterance never reached onStart,
             // so the page's promise does not stay pending.
-            if (active != null && (id.isBlank() || id == active)) forceSpeechEnd(active)
+            if (active != null) forceSpeechEnd(active)
         }
     }
 
@@ -315,6 +391,7 @@ class SpeechBridge(
 
     fun destroy() {
         destroyed = true
+        clearPendingSpeech(acknowledge = false)
         releaseRecognizer()
         tts?.shutdown()
         tts = null
@@ -334,14 +411,23 @@ class SpeechBridge(
                         tts?.setOnUtteranceProgressListener(utteranceListener)
                         voices = collectVoices()
                         callJs(CALLBACKS + ".onVoicesChanged(${voices})")
+                        // A speak() that arrived while the engine was starting.
+                        runPendingSpeech()
                     } else {
                         ttsReady = false
                         Log.w(TAG, "TextToSpeech init failed: $status")
+                        // Allow a later speak() to construct a fresh engine
+                        // instead of being stuck behind a dead one.
+                        runCatching { tts?.shutdown() }
+                        tts = null
+                        clearPendingSpeech(acknowledge = true)
                     }
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "TextToSpeech init failed", e)
+            tts = null
+            clearPendingSpeech(acknowledge = true)
         }
     }
 
@@ -499,6 +585,8 @@ class SpeechBridge(
     companion object {
         private const val TAG = "OpenCodeMobile"
         private const val CALLBACKS = "window.__ocMobileSpeechCallbacks"
+        /** How long a queued utterance waits for TextToSpeech to initialize. */
+        private const val TTS_INIT_TIMEOUT_MS = 8_000L
 
         private fun defaultVoices(): JSONArray {
             val lang = try {

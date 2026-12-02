@@ -8,6 +8,7 @@
     <string name="status_ready">已就绪</string>
     <string name="status_error">启动失败</string>
     <string name="status_stopped">运行时已停止，点重试重新启动</string>
+    <string name="status_no_port">找不到可用的本地端口，请重启应用后重试</string>
     <string name="status_login_failed">登录本地服务失败，请点重试</string>
     <string name="splash_tagline">本地优先 · 随身编码</string>
     <string name="splash_hint">首次启动需要解压运行时，可能需要几分钟</string>

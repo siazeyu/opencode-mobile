@@ -83,6 +83,9 @@ if [ "$DRY_RUN" -eq 0 ]; then
   gh auth status >/dev/null 2>&1 || { echo "gh is not authenticated." >&2; exit 1; }
 fi
 
+log "version checks"
+./scripts/check-release-version.sh
+
 log "static checks"
 ./scripts/check-static.sh
 
@@ -94,6 +97,7 @@ grep -q 'application-debuggable' <(aapt dump badging "$APK" 2>/dev/null) && {
   echo "refusing to publish a debuggable APK" >&2
   exit 1
 }
+./scripts/check-release-version.sh --apk "$APK"
 
 ( cd "$PROJECT_DIR/build" && sha256sum opencode-mobile-release.apk > SHA256SUMS )
 log "checksums"
