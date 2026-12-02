@@ -102,6 +102,10 @@ class MainActivity : Activity() {
     @Volatile
     private var pageShown = false
 
+    /** Bumped on every main-frame navigation so a stale first-paint poll stops. */
+    private var paintWatch = 0
+    private var paintingFor = -1
+
     /** Set when the runtime restarts, so READY reloads instead of leaving a dead page. */
     @Volatile
     private var pageStale = false
@@ -704,13 +708,17 @@ class MainActivity : Activity() {
                         pageStale = false
                         connect(url)
                     }
-                    else -> overlay.visibility = View.GONE
+                    // Never lift the splash just because the runtime is ready:
+                    // the page may still be booting, and its own loading screen
+                    // is an empty dark rectangle. Only a painted page may win.
+                    else -> if (pageShown) overlay.visibility = View.GONE
                 }
             }
 
             RuntimeState.Phase.ERROR -> {
                 loaded = false
                 pageStale = false
+                cancelPaintWatch()
                 showOverlay(showError = true)
                 status.text = message.ifBlank { getString(R.string.status_error) }
                 window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -800,6 +808,7 @@ class MainActivity : Activity() {
     private fun connect(baseUrl: String) {
         val url = baseUrl.trimEnd('/')
         currentUrl = url
+        cancelPaintWatch()
         syncRuntimeCache()
         val password = prefs.password
 
@@ -1011,6 +1020,7 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 Log.i(TAG, "page started: $url")
+                paintWatch++
                 pageProgress.animate().cancel()
                 pageProgress.alpha = 1f
                 pageProgress.progress = 0
@@ -1022,17 +1032,25 @@ class MainActivity : Activity() {
             }
 
             override fun onPageCommitVisible(view: WebView, url: String?) {
-                pageShown = true
-                overlay.visibility = View.GONE
+                // A commit only means the response body reached the DOM. The
+                // runtime UI commits OpenChamber's own #initial-loading first,
+                // which is an empty dark block: hiding the native splash here
+                // is exactly the black screen users see while the UI boots.
+                // Keep the splash up until the document actually draws.
+                if (!isRuntimeDocument(url)) return
                 injectSpeechShimFallback(view)
+                waitForFirstPaint(view, url!!, showSplash = true)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
-                pageShown = true
                 loadRetries = 0
-                overlay.visibility = View.GONE
+                // about:blank and outside documents must not dismiss the splash.
+                if (!isRuntimeDocument(url)) return
                 injectSpeechShimFallback(view)
                 watchForBlankPage(view, url)
+                // Some WebView versions skip onPageCommitVisible; make sure the
+                // splash still yields to a painted page.
+                waitForFirstPaint(view, url!!, showSplash = false)
             }
 
             /**
@@ -1302,7 +1320,89 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Some links inside the UI navigate to a document that the app does not
+     * True when a navigation target is a document of the running runtime (the
+     * UI, its login page or an API page). `about:blank`, error pages and
+     * outside documents must never dismiss the startup splash.
+     */
+    private fun isRuntimeDocument(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return isRuntimeOrigin(Uri.parse(url))
+    }
+
+    /** Stops any first-paint poll; a new navigation or a failure supersedes it. */
+    private fun cancelPaintWatch() {
+        paintWatch++
+        paintingFor = -1
+    }
+
+    /**
+     * Keeps the native splash up until the runtime page really draws.
+     *
+     * OpenChamber's own `#initial-loading` is an empty, near-black rectangle,
+     * so the page is visually indistinguishable from a dead WebView between
+     * the document commit and React's first render. Dismissing the splash at
+     * commit therefore showed users a black screen for the whole UI boot.
+     */
+    private fun waitForFirstPaint(view: WebView, url: String, showSplash: Boolean) {
+        if (view !== webView) return
+        val token = paintWatch
+        if (showSplash) {
+            showOverlay(showError = false)
+            status.text = getString(R.string.status_loading_ui)
+        }
+        if (paintingFor == token) return
+        paintingFor = token
+        pollForFirstPaint(view, token, url, 0L)
+    }
+
+    private fun pollForFirstPaint(view: WebView, token: Int, url: String, waited: Long) {
+        if (view !== webView || token != paintWatch || isFinishing || isDestroyed) return
+        val script = "(function(){" +
+            "var s=document.getElementById('initial-loading');" +
+            "var splash=!!s&&!s.classList.contains('fade-out')" +
+            "&&getComputedStyle(s).display!=='none'&&s.getBoundingClientRect().height>0;" +
+            "var b=document.body;" +
+            "var text=b&&b.innerText?b.innerText.trim().length:0;" +
+            "var media=document.querySelectorAll('img,svg,canvas,video,iframe').length;" +
+            "return JSON.stringify({splash:splash?1:0,text:text,media:media});})()"
+        view.evaluateJavascript(script) { raw ->
+            if (token != paintWatch) return@evaluateJavascript
+            val inner = runCatching { JSONTokener(raw).nextValue().toString() }.getOrNull()
+            val obj = runCatching { JSONObject(inner ?: "") }.getOrNull()
+                ?: return@evaluateJavascript
+            val splash = obj.optInt("splash", 0) == 1
+            val text = obj.optInt("text", 0)
+            val media = obj.optInt("media", 0)
+            // Only a page that left its loading state and shows real content
+            // counts as painted; a dark empty body does not.
+            if (!splash && (text > 0 || media > 0)) {
+                Log.i(TAG, "first paint at $url")
+                paintingFor = -1
+                pageShown = true
+                overlay.visibility = View.GONE
+            }
+        }
+        val next = waited + FIRST_PAINT_POLL_MS
+        if (next >= FIRST_PAINT_TIMEOUT_MS) {
+            view.postDelayed({
+                if (token != paintWatch || paintingFor != token) return@postDelayed
+                paintingFor = -1
+                if (!pageShown) {
+                    Log.w(TAG, "runtime UI never painted at $url — offering a retry")
+                    showOverlay(showError = true)
+                    status.text = getString(R.string.status_ui_timeout)
+                }
+            }, FIRST_PAINT_POLL_MS)
+        } else {
+            view.postDelayed(
+                { pollForFirstPaint(view, token, url, next) },
+                FIRST_PAINT_POLL_MS
+            )
+        }
+    }
+
+    /**
+     * Some links inside the UI navigate to a document the app does not
      * own (a bare API/download URL, a route the server answers with an empty
      * shell). When that happens the WebView shows nothing but its black
      * background and the user's only way out is the Back key. Detect it and
@@ -1323,6 +1423,10 @@ class MainActivity : Activity() {
 
     private fun probePage(view: WebView, url: String, isShell: Boolean) {
         if (view !== webView || isFinishing || isDestroyed) return
+        // A shell that is still booting is covered by the startup splash and
+        // watched by pollForFirstPaint; reloading it here would restart the
+        // UI boot instead of letting it finish.
+        if (isShell && paintingFor == paintWatch) return
         if (view.url != url) return // the user navigated again in the meantime
         val script = "(function(){" +
             "var r=document.getElementById('root');" +
@@ -1443,6 +1547,10 @@ class MainActivity : Activity() {
         private const val MAX_LOAD_RETRIES = 5
         private const val MAX_LOGIN_RETRIES = 3
         private const val RECOVERY_COOLDOWN_MS = 60_000L
+
+        /** First-paint watchdog: the splash yields only to a page that draws. */
+        private const val FIRST_PAINT_POLL_MS = 300L
+        private const val FIRST_PAINT_TIMEOUT_MS = 60_000L
         private const val TAG = "OpenCodeMobile"
         private val SPEECH_HEAD_TAG = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
         private val SPEECH_HTML_TAG = Regex("<html[^>]*>", RegexOption.IGNORE_CASE)

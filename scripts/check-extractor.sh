@@ -81,8 +81,11 @@ def write(name, entries):
     os.unlink(raw)
 
 
-# Absolute targets must be stored relative to the extraction root.
+# Absolute targets must be stored relative to the extraction root. The real
+# runtime archive starts with the "./" root entry (tar -C rootfs .), which must
+# be skipped instead of being mistaken for a link pointing outside the root.
 write("runtime", [
+    ("./",),
     ("./usr",),
     ("./usr/bin",),
     ("./usr/bin/tool", "hi\n"),

@@ -334,17 +334,20 @@ function sync() {
   `.oc-keyboard-open`，且 `dist` 中没有把高度反写进容器；
 * 终端 `fit()` 只在真实尺寸变化时跑一次，没有回调环。
 
-### 8.1 黑屏 / 跳屏：三个宿主侧原因
+### 8.1 黑屏 / 跳屏：五个宿主侧原因
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
+| 启动后整块黑屏，几秒到几十秒后才出现界面 | 宿主在 `onPageCommitVisible` 就撤掉启动遮罩，而 Web 端自己的 `#initial-loading` 是一个**空的深色块**（`dist/index.html` 里只有 `<div id="initial-loading"></div>` 和 `background: #151313`），React 挂载前就是一块近黑色页面 | 遮罩改为等页面**真正画出内容**（离开加载态且有文字/图像）才撤；`about:blank` 与非运行时文档不再触发撤遮罩；60 秒未绘制显示超时与重试 |
 | 整块页面变黑，只能杀进程 | WebView 的渲染进程是独立进程，内存压力下会被系统回收；不处理 `onRenderProcessGone` 时视图会永久停留在黑屏 | 重建 WebView 并重新登录加载 |
 | 页面白/黑闪一下、滚动位置丢失 | 旋转、字体大小、分屏等配置变化触发 Activity 重建，WebView 被销毁重载 | `configChanges` 补齐 `smallestScreenSize / density / fontScale / keyboard / navigation` |
 | 从后台回来、或授权存储后整屏变黑 | 运行时重启时 `RuntimeState` 会重新发 `INSTALLING/STARTING`，旧逻辑每次都盖上全屏黑色遮罩；同时 `onResume` 用「存储是否已挂载」判断是否重启，卷在媒体扫描/开机阶段会抖动，导致反复重启 | 页面显示过后不再盖遮罩（改为静默重启并在 `READY` 时重载）；权限判断只看授权状态 |
 | 点某些链接后整页变黑，按返回键才恢复 | 链接把 WebView 导航到一个不属于 UI 的文档（裸 `/api/...`、下载 URL、服务端返回空壳的路径），页面没有 `#root` 内容，只剩宿主黑色背景 | `onPageFinished` 后 4 s 探测 DOM（`#root` 子节点、splash、正文长度、`img/video/canvas`）；判定为空文档时自动 `goBack()`，空壳则 `reload()` 一次（60 s 冷却） |
 
 诊断：每次主文档导航和探测结果都会打到 logcat 标签 `OpenCodeMobile`
-（`adb logcat -s OpenCodeMobile`），能直接看到黑屏时停在哪个 URL。
+（`adb logcat -s OpenCodeMobile`），能直接看到黑屏时停在哪个 URL；首屏还会记录
+`first paint at <url>`，60 秒仍未绘制则记录 `runtime UI never painted`，用来区分
+「文档没提交」和「文档提交了但 React 没画出内容」。
 
 另外：`WebView` 与窗口背景都固定为黑色（`setBackgroundColor(Color.BLACK)`、主题 `windowBackground`），
 避免首帧/换页时闪白；`onReceivedError` 对主文档做 5 次退避重试，服务重启期间

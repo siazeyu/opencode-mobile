@@ -108,6 +108,14 @@ object TarExtractor {
                             if (!target.startsWith(root)) {
                                 throw SecurityException("Blocked path traversal: ${entry.name}")
                             }
+                            // The archive starts with a "./" entry for the
+                            // extraction root itself. Its parent is outside the
+                            // root by definition, so verifyParent() would
+                            // reject the whole install as a symlink escape.
+                            if (target == root) {
+                                entry = tar.nextEntry
+                                continue
+                            }
 
                             when {
                                 entry.isDirectory -> {

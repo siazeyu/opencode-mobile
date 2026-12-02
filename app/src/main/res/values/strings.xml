@@ -5,6 +5,8 @@
     <string name="channel_runtime_desc">保持 OpenCode 运行时在后台运行</string>
     <string name="status_preparing">正在准备运行时…</string>
     <string name="status_starting">正在启动 OpenCode…</string>
+    <string name="status_loading_ui">正在加载界面…</string>
+    <string name="status_ui_timeout">界面加载超时，请点重试</string>
     <string name="status_ready">已就绪</string>
     <string name="status_error">启动失败</string>
     <string name="status_stopped">运行时已停止，点重试重新启动</string>
