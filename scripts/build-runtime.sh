@@ -80,6 +80,11 @@ ln -sfn /opt/node/bin/node "$ROOTFS/usr/local/bin/node"
 ln -sfn /opt/node/bin/node "$ROOTFS/usr/local/bin/nodejs"
 ln -sfn /opt/node/bin/npm  "$ROOTFS/usr/local/bin/npm"
 ln -sfn /opt/node/bin/npx  "$ROOTFS/usr/local/bin/npx"
+# OpenChamber and OpenCode both self-update with `npm install -g`. Point npm's
+# global prefix at the same tree that holds the runtime packages, otherwise the
+# install lands in /opt/node/lib/node_modules and the running copy never changes.
+mkdir -p "$ROOTFS/opt/node/etc"
+printf 'prefix=/opt/opencode\n' > "$ROOTFS/opt/node/etc/npmrc"
 
 log "install guest packages (apt pointed at the rootfs, no chroot needed)"
 # This environment cannot chroot (it returns success but stays on the host), so
@@ -242,12 +247,24 @@ log "prune foreign platform binaries"
 rm -rf "$NPM_DIR/node_modules/@opencode/cli-linux-arm64-musl" || true
 rm -rf "$NPM_DIR/node_modules/@types" || true
 # @opencode/cli's postinstall (skipped above) normally copies the platform
-# build to bin/opencode.exe. Point the launcher at the single arm64 binary
-# instead of storing a second 270 MB copy.
+# build to bin/opencode.exe. Move it there instead of storing a second 270 MB
+# copy, and point the platform package back at it with a relative symlink.
+# bin/opencode.exe must be a real file: `opencode upgrade` derives the npm
+# prefix from the real path of its own executable, and a symlink into
+# @opencode/cli-linux-arm64 makes it fail with "Could not detect the
+# installation method". (A hardlink would work too, but proot's
+# --link2symlink turns it into a broken .l2s.* chain when the build runs inside
+# the Android guest.)
 CLI_BIN="$NPM_DIR/node_modules/@opencode/cli/bin/opencode.exe"
 CLI_ARM64="$NPM_DIR/node_modules/@opencode/cli-linux-arm64/bin/opencode"
+mkdir -p "$(dirname "$CLI_BIN")"
 rm -f "$CLI_BIN"
-ln -s ../../cli-linux-arm64/bin/opencode "$CLI_BIN"
+mv "$CLI_ARM64" "$CLI_BIN"
+ln -s ../../cli/bin/opencode.exe "$CLI_ARM64"
+if [ -L "$CLI_BIN" ] || [ ! -s "$CLI_BIN" ]; then
+  echo "ERROR: $CLI_BIN is not a real file" >&2
+  exit 1
+fi
 find "$NPM_DIR/node_modules" -maxdepth 3 -type d \( -name darwin-arm64 -o -name darwin-x64 -o -name win32-arm64 -o -name win32-x64 -o -name linux-x64 \) -prune -exec rm -rf {} + 2>/dev/null || true
 # npm installs the musl builds next to the glibc ones (the platform packages do
 # not declare libc), and the guest is Ubuntu/glibc: drop the duplicates.
@@ -264,15 +281,162 @@ find "$NPM_DIR/node_modules" -type d -name '7zip-bin' 2>/dev/null | while IFS= r
     -exec rm -rf {} + 2>/dev/null || true
 done
 
+# Lay the packages out the way a global npm install does: npm's global prefix
+# is /opt/opencode, so global packages live in /opt/opencode/lib/node_modules
+# and their binaries in /opt/opencode/bin. Both OpenCode's `opencode upgrade`
+# and OpenChamber's self-update install with `npm install -g`; a flat
+# /opt/opencode/node_modules tree made npm install somewhere else (or made the
+# upgrade land outside the running copy).
 wipe "$ROOTFS/opt/opencode"
-mkdir -p "$ROOTFS/opt/opencode"
-cp -a "$NPM_DIR/node_modules" "$ROOTFS/opt/opencode/node_modules"
-cp "$NPM_DIR/package.json" "$ROOTFS/opt/opencode/package.json"
+mkdir -p "$ROOTFS/opt/opencode/lib" "$ROOTFS/opt/opencode/bin"
+cp -a "$NPM_DIR/node_modules" "$ROOTFS/opt/opencode/lib/node_modules"
+# Guard against a build host that emulates hardlinks (proot --link2symlink):
+# it would ship .l2s.* chains and a dangling opencode.exe, which tar and the
+# Android extractor cannot represent.
+if find "$ROOTFS/opt/opencode/lib/node_modules" -name '.l2s.*' -print -quit 2>/dev/null | grep -q .; then
+  echo "ERROR: link2symlink artifacts in the runtime; build on a normal Linux host" >&2
+  exit 1
+fi
+if [ -L "$ROOTFS/opt/opencode/lib/node_modules/@opencode/cli/bin/opencode.exe" ]; then
+  echo "ERROR: opencode.exe became a symlink during the copy" >&2
+  exit 1
+fi
+# The hidden lockfile describes the build-time project tree, not the global
+# prefix. npm rebuilds it on the first `npm install -g`; shipping it would make
+# npm think the global tree is already resolved.
+rm -f "$ROOTFS/opt/opencode/lib/node_modules/.package-lock.json"
 
 log "write entrypoints"
 mkdir -p "$ROOTFS/usr/local/bin"
-ln -sfn /opt/opencode/node_modules/.bin/opencode "$ROOTFS/usr/local/bin/opencode"
-ln -sfn /opt/opencode/node_modules/.bin/openchamber "$ROOTFS/usr/local/bin/openchamber"
+# Mirror npm's global bin links (relative, like npm creates them) so a later
+# `npm install -g` replaces the same entries instead of adding parallel ones.
+ln -sfn ../lib/node_modules/@opencode/cli/bin/opencode.exe "$ROOTFS/opt/opencode/bin/opencode"
+ln -sfn ../lib/node_modules/@opencode/cli/bin/opencode.exe "$ROOTFS/opt/opencode/bin/opencode2"
+ln -sfn ../lib/node_modules/@openchamber/web/build/bin/cli.js "$ROOTFS/opt/opencode/bin/openchamber"
+ln -sfn /opt/opencode/bin/opencode "$ROOTFS/usr/local/bin/opencode"
+ln -sfn /opt/opencode/bin/openchamber "$ROOTFS/usr/local/bin/openchamber"
+
+# proot's --link2symlink emulates the hardlink @opencode/cli's postinstall
+# creates with a symlink chain. `opencode upgrade` identifies npm by the real
+# path of its own executable, so a symlink into @opencode/cli-linux-arm64 makes
+# the *next* upgrade fail with "Could not detect the installation method".
+# Wrap npm: skip the postinstall for @opencode/cli and put the platform binary
+# in bin/opencode.exe ourselves (a rename, so only one 270 MB copy remains).
+cat > "$ROOTFS/opt/opencode/bin/npm" <<'SH'
+#!/bin/sh
+# Delegate to npm, then make sure @opencode/cli/bin/opencode.exe is a real file.
+real_npm=/opt/node/bin/npm
+root=/opt/opencode/lib/node_modules
+exe=$root/@opencode/cli/bin/opencode.exe
+src=$root/@opencode/cli-linux-arm64/bin/opencode
+pkg=$root/@opencode/cli/package.json
+
+opencode_install=
+for arg do
+  case "$arg" in
+    @opencode/cli|@opencode/cli@*|@opencode/cli-linux-arm64|@opencode/cli-linux-arm64@*)
+      opencode_install=1 ;;
+  esac
+done
+
+# The postinstall would create a link2symlink chain for the 270 MB binary.
+# Skipping it and moving the platform binary is cheaper and keeps the real path
+# stable for `opencode upgrade`.
+if [ -n "$opencode_install" ]; then
+  "$real_npm" --ignore-scripts "$@"
+else
+  "$real_npm" "$@"
+fi
+status=$?
+
+is_binary() {
+  [ -f "$1" ] && [ ! -L "$1" ] &&
+    [ "$(stat -c %s "$1" 2>/dev/null || echo 0)" -gt 1048576 ]
+}
+
+resolve() { readlink -f "$1" 2>/dev/null || true; }
+
+# Keep a single copy: once exe holds the binary, point the platform package's
+# name at it. The next npm install replaces this link with the new binary.
+link_platform() {
+  [ -d "$(dirname "$src")" ] || return 0
+  if [ "$src" -ef "$exe" ] 2>/dev/null; then return 0; fi
+  rm -f "$src" 2>/dev/null || true
+  ln -s ../../cli/bin/opencode.exe "$src" 2>/dev/null || true
+}
+
+materialize() {
+  # The normal path: npm left a real platform binary. Rename it into place.
+  if [ -f "$src" ] && [ ! -L "$src" ] && is_binary "$src"; then
+    if [ "$src" -ef "$exe" ] 2>/dev/null; then
+      link_platform
+      return 0
+    fi
+    rm -f "$exe" 2>/dev/null || true
+    mkdir -p "$(dirname "$exe")" 2>/dev/null || true
+    if mv -f "$src" "$exe" 2>/dev/null; then
+      chmod 755 "$exe" 2>/dev/null || true
+      link_platform
+      return 0
+    fi
+  fi
+
+  # link2symlink chain (postinstall ran anyway): copy the real file out.
+  real=
+  if [ -L "$src" ]; then real=$(resolve "$src"); fi
+  if [ -z "$real" ] || [ "$real" = "$exe" ]; then
+    if [ -L "$exe" ]; then real=$(resolve "$exe"); fi
+  fi
+  case "$real" in
+    "$root"/*) ;;
+    *) real= ;;
+  esac
+  if [ -n "$real" ] && is_binary "$real"; then
+    tmp="$exe.oc-real.$$"
+    if cp "$real" "$tmp" 2>/dev/null; then
+      chmod 755 "$tmp" 2>/dev/null || true
+      rm -f "$exe" 2>/dev/null || true
+      if mv -f "$tmp" "$exe" 2>/dev/null; then
+        link_platform
+        return 0
+      fi
+      rm -f "$tmp" 2>/dev/null || true
+    fi
+  fi
+
+  # Nothing usable: ask npm for the platform package the launcher declares.
+  [ -f "$pkg" ] || return 1
+  ver=$("/opt/node/bin/node" -e \
+    'const p=require(process.argv[1]);process.stdout.write((p.optionalDependencies||{})["@opencode/cli-linux-arm64"]||"")' \
+    "$pkg" 2>/dev/null) || return 1
+  [ -n "$ver" ] || return 1
+  "$real_npm" install -g --ignore-scripts --force --no-audit --no-fund \
+    --loglevel=error "@opencode/cli-linux-arm64@$ver" >/dev/null 2>&1 || return 1
+  if [ -f "$src" ] && [ ! -L "$src" ] && is_binary "$src"; then
+    rm -f "$exe" 2>/dev/null || true
+    mkdir -p "$(dirname "$exe")" 2>/dev/null || true
+    if mv -f "$src" "$exe" 2>/dev/null; then
+      chmod 755 "$exe" 2>/dev/null || true
+      link_platform
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if [ -e "$exe" ] || [ -L "$exe" ] || [ -e "$src" ] || [ -L "$src" ]; then
+  if is_binary "$exe" && { [ "$src" -ef "$exe" ] 2>/dev/null; }; then
+    : # build-time hardlink or the link we made below: already correct
+  elif is_binary "$exe" && [ ! -e "$src" ] && [ ! -L "$src" ]; then
+    link_platform
+  elif ! materialize; then
+    # A failed repair must not be reported as a successful install.
+    [ -n "$opencode_install" ] && status=1
+  fi
+fi
+exit "$status"
+SH
+chmod 755 "$ROOTFS/opt/opencode/bin/npm"
 
 cat > "$ROOTFS/usr/local/bin/oc-runtime" <<'SH'
 #!/bin/bash
@@ -280,17 +444,28 @@ cat > "$ROOTFS/usr/local/bin/oc-runtime" <<'SH'
 set -euo pipefail
 
 export HOME=/root
-export PATH=/opt/node/bin:/opt/opencode/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/opt/opencode/bin:/opt/node/bin:/opt/opencode/lib/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# npm's global prefix. /opt/node/etc/npmrc says the same, but the environment
+# wins over any ~/.npmrc the user may have left in the persistent home.
+export NPM_CONFIG_PREFIX=/opt/opencode
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
 export TERM=xterm-256color
 export OPENCODE_CONFIG_HOME=/root/.config/opencode
 export OPENCODE_DATA_HOME=/root/.local/share/opencode
-export OPENCODE_BINARY=/opt/opencode/node_modules/@opencode/cli-linux-arm64/bin/opencode
+# Run the CLI through @opencode/cli's launcher, not the platform package:
+# `opencode upgrade` reads its own real path to find the npm prefix.
+export OPENCODE_BINARY=/opt/opencode/lib/node_modules/@opencode/cli/bin/opencode.exe
 export XDG_CONFIG_HOME=/root/.config
 export XDG_DATA_HOME=/root/.local/share
 export XDG_CACHE_HOME=/root/.cache
 export NODE_OPTIONS="${NODE_OPTIONS:-}"
+# OpenChamber refuses to self-update a foreground server unless a service
+# manager owns it. There is no systemd in the guest, so pretend to be one:
+# /usr/local/bin/systemd-run queues the update for the supervisor below and
+# /usr/local/bin/systemctl accepts the restart request.
+export INVOCATION_ID=opencode-mobile
+export OPENCHAMBER_SYSTEMD_UNIT=openchamber.service
 
 # Android gives the app process a few extra supplementary groups (inet,
 # everybody, <uid>_cache, all_<uid>, u999_everybody). proot passes them into the
@@ -341,18 +516,114 @@ if [ -d /root/storage ]; then
 fi
 
 cd "$WORKSPACE"
-# Pass the UI password through the environment instead of argv: a command line
-# is visible to every process in the guest, while /proc/<pid>/environ is only
-# readable by the same uid (still not a sandbox, but a smaller surface).
-exec env OPENCHAMBER_UI_PASSWORD="$PASSWORD" openchamber serve \
-  --foreground \
-  --host 127.0.0.1 \
-  --port "$PORT"
+
+# The server runs as a supervised child instead of replacing this process with
+# `exec`: an in-app OpenChamber update has to install the new package and start
+# it again, and `--kill-on-exit` on proot means the supervisor must outlive
+# every restart.
+UPDATE_DIR=/run/openchamber
+UPDATE_REQUEST="$UPDATE_DIR/update-request.sh"
+UPDATE_RUNNING="$UPDATE_DIR/update-request.running"
+mkdir -p "$UPDATE_DIR"
+rm -f "$UPDATE_REQUEST" "$UPDATE_RUNNING"
+
+SERVER_PID=
+start_server() {
+  # Pass the UI password through the environment instead of argv: a command
+  # line is visible to every process in the guest, while /proc/<pid>/environ is
+  # only readable by the same uid (still not a sandbox, but a smaller surface).
+  env OPENCHAMBER_UI_PASSWORD="$PASSWORD" \
+    openchamber serve --foreground --host 127.0.0.1 --port "$PORT" &
+  SERVER_PID=$!
+}
+
+stop_server() {
+  [ -n "${SERVER_PID:-}" ] || return 0
+  local pid="$SERVER_PID"
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+  SERVER_PID=
+}
+
+shutdown() {
+  stop_server
+  exit 0
+}
+trap shutdown TERM INT
+
+start_server
+while true; do
+  if [ -s "$UPDATE_REQUEST" ]; then
+    mv -f "$UPDATE_REQUEST" "$UPDATE_RUNNING"
+    # The update route answers the browser right after queueing the command;
+    # give that response a moment to leave before npm starts.
+    sleep 2
+    echo "runtime: applying OpenChamber update"
+    # Run the install while the old server stays up (that is what systemd would
+    # do with a separate unit). Stopping it for the whole npm install would
+    # leave the WebView on an error page for minutes.
+    if sh "$UPDATE_RUNNING"; then
+      echo "runtime: OpenChamber update finished"
+    else
+      echo "runtime: OpenChamber update failed; restarting the previous version" >&2
+    fi
+    rm -f "$UPDATE_RUNNING"
+    # The update script's `systemctl restart` is a no-op; restart here so the
+    # running process actually picks up the new package.
+    stop_server
+    start_server
+    continue
+  fi
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=
+    echo "runtime: OpenChamber exited, restarting" >&2
+    sleep 1
+    start_server
+    continue
+  fi
+  sleep 1
+done
 SH
 chmod 755 "$ROOTFS/usr/local/bin/oc-runtime"
 
+# Minimal stand-ins for systemd. OpenChamber's self-update path hands the
+# install command to `systemd-run` and then restarts via `systemctl`; the
+# supervisor in oc-runtime owns both steps instead.
+cat > "$ROOTFS/usr/local/bin/systemd-run" <<'SH'
+#!/bin/sh
+# Queue the command OpenChamber would have handed to systemd. oc-runtime runs
+# it while the server keeps serving, then restarts into the new version.
+script=
+for arg do script=$arg; done
+[ -n "$script" ] || exit 1
+mkdir -p /run/openchamber
+printf '%s\n' "$script" > /run/openchamber/update-request.sh.tmp
+mv -f /run/openchamber/update-request.sh.tmp /run/openchamber/update-request.sh
+exit 0
+SH
+chmod 755 "$ROOTFS/usr/local/bin/systemd-run"
+
+cat > "$ROOTFS/usr/local/bin/systemctl" <<'SH'
+#!/bin/sh
+# The guest has no systemd. oc-runtime restarts the server after an update, so
+# accepting the restart request is enough.
+exit 0
+SH
+chmod 755 "$ROOTFS/usr/local/bin/systemctl"
+
 cat > "$ROOTFS/etc/profile.d/10-opencode.sh" <<'SH'
-export PATH=/opt/node/bin:/opt/opencode/node_modules/.bin:$PATH
+export PATH=/opt/opencode/bin:/opt/node/bin:/opt/opencode/lib/node_modules/.bin:$PATH
+export NPM_CONFIG_PREFIX=/opt/opencode
+export OPENCODE_BINARY=/opt/opencode/lib/node_modules/@opencode/cli/bin/opencode.exe
 SH
 
 log "finalise guest configuration"
@@ -396,13 +667,13 @@ rm -rf "$ROOTFS/opt/node/include" "$ROOTFS/opt/node/share/doc" "$ROOTFS/opt/node
        "$ROOTFS/opt/node/share/systemtap" "$ROOTFS/opt/node/lib/node_modules/npm/docs" \
        "$ROOTFS/opt/node/lib/node_modules/npm/man" || true
 # Never drop LICENSE/COPYING/NOTICE just because they end in .md.
-find "$ROOTFS/opt/opencode/node_modules" -type f -name '*.md' \
+find "$ROOTFS/opt/opencode/lib/node_modules" -type f -name '*.md' \
   ! -iname 'LICENSE*' ! -iname 'LICENCE*' ! -iname 'COPYING*' ! -iname 'NOTICE*' \
   -delete 2>/dev/null || true
-find "$ROOTFS/opt/opencode/node_modules" -name '*.map' -delete 2>/dev/null || true
-find "$ROOTFS/opt/opencode/node_modules" -type d -name test -prune -exec rm -rf {} + 2>/dev/null || true
-find "$ROOTFS/opt/opencode/node_modules" -type d -name tests -prune -exec rm -rf {} + 2>/dev/null || true
-find "$ROOTFS/opt/opencode/node_modules" -type d -name __tests__ -prune -exec rm -rf {} + 2>/dev/null || true
+find "$ROOTFS/opt/opencode/lib/node_modules" -name '*.map' -delete 2>/dev/null || true
+find "$ROOTFS/opt/opencode/lib/node_modules" -type d -name test -prune -exec rm -rf {} + 2>/dev/null || true
+find "$ROOTFS/opt/opencode/lib/node_modules" -type d -name tests -prune -exec rm -rf {} + 2>/dev/null || true
+find "$ROOTFS/opt/opencode/lib/node_modules" -type d -name __tests__ -prune -exec rm -rf {} + 2>/dev/null || true
 # Python ships its full regression suite (~15 MiB uncompressed) under
 # /usr/lib/python3.x/test; nothing in the guest imports it.
 rm -rf "$ROOTFS"/usr/lib/python3*/test || true
@@ -416,7 +687,7 @@ fi
 
 log "size before compression"
 du -sh "$ROOTFS"
-du -sh "$ROOTFS/opt/opencode/node_modules" "$ROOTFS/opt/node" 2>/dev/null
+du -sh "$ROOTFS/opt/opencode/lib/node_modules" "$ROOTFS/opt/node" 2>/dev/null
 
 log "pack runtime-arm64.tar.xz"
 mkdir -p "$(dirname "$OUT")"

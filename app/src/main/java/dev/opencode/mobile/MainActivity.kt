@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -79,6 +80,14 @@ class MainActivity : Activity() {
 
     private var monitorPanel: MonitorPanel? = null
     private var monitorScrim: View? = null
+    private var terminalPanel: TerminalPanel? = null
+    private var terminalScrim: View? = null
+    private var terminalLayoutListener: View.OnLayoutChangeListener? = null
+    private var updatePanel: UpdatePanel? = null
+    private var updateScrim: View? = null
+
+    /** Keeps the daily automatic lookup from running again in the same process. */
+    private var autoUpdateCheckScheduled = false
     private val monitorHandler = Handler(Looper.getMainLooper())
     private val monitorTick = object : Runnable {
         override fun run() {
@@ -126,7 +135,13 @@ class MainActivity : Activity() {
     private var runtimeStarted = false
 
     private val stateListener: (RuntimeState.Phase, String) -> Unit = { phase, message ->
-        runOnUiThread { render(phase, message) }
+        runOnUiThread {
+            render(phase, message)
+            // The debug console only needs to react when the guest becomes
+            // usable; install-progress ticks must not touch the disk on the UI
+            // thread.
+            if (phase == RuntimeState.Phase.READY) terminalPanel?.refreshRuntime()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -142,11 +157,14 @@ class MainActivity : Activity() {
         root = findViewById(R.id.root)
 
         configureWebView()
+        pruneStaleUpdateDownload()
         floating = FloatingMenu(
             this,
             root,
             listOf(
+                FloatingMenu.Action(getString(R.string.fab_terminal)) { toggleTerminal() },
                 FloatingMenu.Action(getString(R.string.fab_monitor)) { toggleMonitor() },
+                FloatingMenu.Action(getString(R.string.fab_update)) { openUpdatePanel(null) },
                 FloatingMenu.Action(getString(R.string.fab_mounts)) { showMounts() },
                 FloatingMenu.Action(getString(R.string.fab_permissions)) { showPermissions() },
                 FloatingMenu.Action(getString(R.string.fab_logs)) { showLogs() },
@@ -197,6 +215,7 @@ class MainActivity : Activity() {
             monitorHandler.removeCallbacks(monitorTick)
             monitorHandler.post(monitorTick)
         }
+        if (prefs.updateAwaitingInstall) resumePendingInstall()
 
         // The user may have granted storage from the system settings and come
         // back before the runtime was ever started. If the permission is still
@@ -372,6 +391,20 @@ class MainActivity : Activity() {
         monitorScrim?.let { root.removeView(it) }
         monitorScrim = null
 
+        terminalPanel?.close()
+        terminalPanel?.let { root.removeView(it) }
+        terminalPanel = null
+        terminalScrim?.let { root.removeView(it) }
+        terminalScrim = null
+        terminalLayoutListener?.let { root.removeOnLayoutChangeListener(it) }
+        terminalLayoutListener = null
+
+        updatePanel?.close()
+        updatePanel?.let { root.removeView(it) }
+        updatePanel = null
+        updateScrim?.let { root.removeView(it) }
+        updateScrim = null
+
         // A destroyed activity must not leave its renderer and JS bridge alive:
         // the native WebView outlives the Java object and keeps the Activity
         // (and its handlers) reachable.
@@ -415,6 +448,14 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (updatePanel != null) {
+            closeUpdatePanel(userDismissed = true)
+            return
+        }
+        if (terminalPanel != null) {
+            closeTerminal()
+            return
+        }
         if (monitorPanel != null) {
             closeMonitor()
             return
@@ -755,6 +796,8 @@ class MainActivity : Activity() {
             closeMonitor()
             return
         }
+        if (terminalPanel != null) closeTerminal()
+        if (updatePanel != null) closeUpdatePanel()
         if (root.width == 0) {
             root.post { if (monitorPanel == null) toggleMonitor() }
             return
@@ -802,6 +845,233 @@ class MainActivity : Activity() {
         panel.animate().alpha(0f).translationY(dp(10).toFloat()).setDuration(120)
             .withEndAction { root.removeView(panel) }
             .start()
+    }
+
+    /**
+     * The native console is deliberately independent of the WebView: it can
+     * inspect the guest as soon as the rootfs exists, instead of waiting for
+     * OpenChamber to boot.
+     */
+    private fun toggleTerminal() {
+        if (terminalPanel != null) {
+            closeTerminal()
+            return
+        }
+        if (root.width == 0 || root.height == 0) {
+            root.post { if (terminalPanel == null) toggleTerminal() }
+            return
+        }
+        if (monitorPanel != null) closeMonitor()
+        if (updatePanel != null) closeUpdatePanel()
+
+        val scrimView = View(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            setOnClickListener { closeTerminal() }
+        }
+        root.addView(
+            scrimView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        terminalScrim = scrimView
+
+        val panel = TerminalPanel(
+            this,
+            onClose = { closeTerminal() },
+            isGuestReady = { RuntimeInstaller(this).isReady() }
+        )
+        val width = minOf(dp(440), (root.width - dp(24)).coerceAtLeast(dp(240)))
+        val height = minOf(dp(520), (root.height - dp(32)).coerceAtLeast(dp(260)))
+        root.addView(
+            panel,
+            FrameLayout.LayoutParams(width, height, Gravity.CENTER)
+        )
+        panel.alpha = 0f
+        panel.translationY = dp(16).toFloat()
+        panel.animate().alpha(1f).translationY(0f).setDuration(170).start()
+        terminalPanel = panel
+
+        // adjustResize shrinks the window when the keyboard opens. Keep the
+        // console inside it so the input row never ends up behind the IME.
+        val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val current = terminalPanel ?: return@OnLayoutChangeListener
+            val params = current.layoutParams as? FrameLayout.LayoutParams
+                ?: return@OnLayoutChangeListener
+            val targetWidth = minOf(dp(440), (root.width - dp(24)).coerceAtLeast(dp(200)))
+            val targetHeight = minOf(dp(520), (root.height - dp(32)).coerceAtLeast(dp(180)))
+            if (params.width != targetWidth || params.height != targetHeight) {
+                params.width = targetWidth
+                params.height = targetHeight
+                current.layoutParams = params
+            }
+        }
+        root.addOnLayoutChangeListener(listener)
+        terminalLayoutListener = listener
+    }
+
+    private fun closeTerminal() {
+        terminalLayoutListener?.let { root.removeOnLayoutChangeListener(it) }
+        terminalLayoutListener = null
+        terminalScrim?.let { root.removeView(it) }
+        terminalScrim = null
+        val panel = terminalPanel ?: return
+        terminalPanel = null
+        panel.close()
+        panel.animate().alpha(0f).translationY(dp(12).toFloat()).setDuration(120)
+            .withEndAction { root.removeView(panel) }
+            .start()
+    }
+
+    /**
+     * A download from a previous build is useless after the user installed the
+     * update through another path. Drop it instead of offering a downgrade and
+     * wasting hundreds of megabytes in the app's external directory.
+     */
+    private fun pruneStaleUpdateDownload() {
+        if (prefs.updateDownloadId < 0L) return
+        val version = prefs.updateVersionName
+        if (version.isNotBlank() && AppVersion.isNewer(version, BuildConfig.VERSION_NAME)) return
+        UpdateDownloader(this).cancel()
+    }
+
+    /**
+     * The update card is deliberately non-modal: closing it only hides the
+     * progress view, and DownloadManager keeps transferring in the background.
+     */
+    private fun openUpdatePanel(info: UpdateInfo?, autoPrompt: Boolean = false) {
+        if (updatePanel != null || isFinishing || isDestroyed) return
+        if (root.width == 0 || root.height == 0) {
+            root.post { openUpdatePanel(info, autoPrompt) }
+            return
+        }
+        if (terminalPanel != null) closeTerminal()
+        if (monitorPanel != null) closeMonitor()
+
+        val scrimView = View(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            setOnClickListener { closeUpdatePanel(userDismissed = true) }
+        }
+        root.addView(
+            scrimView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        updateScrim = scrimView
+
+        val panel = UpdatePanel(
+            this,
+            info,
+            autoPrompt,
+            onClose = { closeUpdatePanel() },
+            onInstall = { uri -> startInstaller(uri) }
+        )
+        val width = minOf(dp(440), (root.width - dp(24)).coerceAtLeast(dp(240)))
+        val height = minOf(dp(500), (root.height - dp(24)).coerceAtLeast(dp(160)))
+        root.addView(panel, FrameLayout.LayoutParams(width, height, Gravity.CENTER))
+        panel.alpha = 0f
+        panel.translationY = dp(14).toFloat()
+        panel.animate().alpha(1f).translationY(0f).setDuration(170).start()
+        updatePanel = panel
+    }
+
+    private fun closeUpdatePanel(userDismissed: Boolean = false) {
+        val panel = updatePanel
+        if (panel != null && userDismissed) panel.noteUserDismissed()
+        updateScrim?.let { root.removeView(it) }
+        updateScrim = null
+        if (panel == null) return
+        updatePanel = null
+        panel.close()
+        panel.animate().alpha(0f).translationY(dp(10).toFloat()).setDuration(120)
+            .withEndAction { root.removeView(panel) }
+            .start()
+    }
+
+    /**
+     * The user may have granted "install unknown apps" while this activity was
+     * in the background. Finish the install only if the permission is now
+     * present; otherwise show why nothing happened instead of bouncing back to
+     * Settings in a loop.
+     */
+    private fun resumePendingInstall() {
+        prefs.updateAwaitingInstall = false
+        if (!packageManager.canRequestPackageInstalls()) {
+            toast(R.string.update_install_permission_denied)
+            return
+        }
+        val uri = UpdateDownloader(this).installUri()
+        if (uri == null) {
+            toast(R.string.update_install_failed)
+            return
+        }
+        root.post { startInstaller(uri) }
+    }
+
+    private fun startInstaller(uri: Uri) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            prefs.updateAwaitingInstall = true
+            val settings = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            Toast.makeText(
+                this,
+                R.string.update_install_permission,
+                Toast.LENGTH_LONG
+            ).show()
+            val opened = runCatching { startActivity(settings) }.isSuccess
+            if (!opened) {
+                prefs.updateAwaitingInstall = false
+                toast(R.string.update_install_permission_failed)
+            }
+            return
+        }
+        prefs.updateAwaitingInstall = false
+        val install = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+            )
+            clipData = ClipData.newRawUri("apk", uri)
+        }
+        val opened = runCatching { startActivity(install) }.isSuccess
+        if (!opened) toast(R.string.update_install_failed)
+    }
+
+    /**
+     * Daily update lookup. It runs only after the Web UI has painted, never
+     * blocks the terminal/runtime, and stays silent when GitHub or the network
+     * is unavailable. A version dismissed from an automatic prompt is ignored
+     * until a manual check.
+     */
+    private fun maybeCheckForUpdates() {
+        if (autoUpdateCheckScheduled || isFinishing || isDestroyed) return
+        autoUpdateCheckScheduled = true
+        if (System.currentTimeMillis() - prefs.updateCheckedAt < UPDATE_CHECK_INTERVAL_MS) {
+            return
+        }
+        Thread({
+            val result = runCatching { UpdateChecker.check() }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onSuccess { info ->
+                    val canPrompt = info != null &&
+                        info.versionName != prefs.ignoredUpdateVersion
+                    val panelOpen = updatePanel != null ||
+                        terminalPanel != null || monitorPanel != null
+                    // Do not consume the daily slot when another panel was in
+                    // the way: the next launch gets another chance to prompt.
+                    if (canPrompt && panelOpen) return@onSuccess
+                    prefs.updateCheckedAt = System.currentTimeMillis()
+                    if (canPrompt) openUpdatePanel(info, autoPrompt = true)
+                }
+            }
+        }, "update-check").apply { isDaemon = true }.start()
     }
 
     /** Signs the WebView in against the loopback server, then loads the UI. */
@@ -1390,6 +1660,7 @@ class MainActivity : Activity() {
                 paintingFor = -1
                 pageShown = true
                 overlay.visibility = View.GONE
+                root.postDelayed({ maybeCheckForUpdates() }, 1_500L)
             }
         }
         val next = waited + FIRST_PAINT_POLL_MS
@@ -1561,6 +1832,7 @@ class MainActivity : Activity() {
         /** First-paint watchdog: the splash yields only to a page that draws. */
         private const val FIRST_PAINT_POLL_MS = 300L
         private const val FIRST_PAINT_TIMEOUT_MS = 60_000L
+        private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
         private const val TAG = "OpenCodeMobile"
         private val SPEECH_HEAD_TAG = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
         private val SPEECH_HTML_TAG = Regex("<html[^>]*>", RegexOption.IGNORE_CASE)

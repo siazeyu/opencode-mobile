@@ -475,9 +475,18 @@ class RuntimeService : Service() {
             ?: emptyList()
     }.getOrDefault(emptyList())
 
-    /** Guards against signalling a recycled pid. */
+    /**
+     * Guards against signalling a recycled pid. Both the rootfs and the entry
+     * point must be exact command-line arguments: the floating debug terminal
+     * also runs proot against the same rootfs, and its `bash -lc ...` argument
+     * may even contain the entry-point path as text.
+     */
     private fun isRuntimeProcess(pid: Int): Boolean = runCatching {
-        File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).contains(prootMarker)
+        val args = File("/proc/$pid/cmdline")
+            .readBytes()
+            .toString(Charsets.UTF_8)
+            .split('\u0000')
+        args.contains(prootMarker) && args.contains(ProotLauncher.RUNTIME_ENTRYPOINT)
     }.getOrDefault(false)
 
     /**
@@ -528,7 +537,8 @@ class RuntimeService : Service() {
      */
     private fun startOrphanMonitor(port: Int, generationAtStart: Int) {
         Thread({
-            var misses = 0
+            var healthy = true
+            var downSince = 0L
             fun stillMine(): Boolean = !stopping && !destroyed &&
                 generation.get() == generationAtStart && prefs.port == port
             while (stillMine()) {
@@ -538,19 +548,36 @@ class RuntimeService : Service() {
                     return@Thread
                 }
                 if (!stillMine()) return@Thread
-                if (!isServerUp(port) || !isOpenChamber(port)) {
-                    misses += 1
-                    if (misses >= 3) {
-                        if (stillMine()) {
-                            // This monitor owns the adoption: drop the pid so a
-                            // later start does not try to stop a dead process.
-                            orphanPid = null
-                            fail(getString(R.string.status_stopped))
-                        }
-                        return@Thread
+                // The proot is what owns the whole guest. A server that is
+                // temporarily gone (the supervisor restarts it after an in-app
+                // update) is not a dead runtime, so only give up when the
+                // tracer itself disappears, or when the restart never finishes.
+                val pid = orphanPid
+                if (pid == null || !isRuntimeProcess(pid)) {
+                    orphanPid = null
+                    fail(getString(R.string.status_stopped))
+                    return@Thread
+                }
+                if (isServerUp(port) && isOpenChamber(port)) {
+                    downSince = 0L
+                    if (!healthy) {
+                        healthy = true
+                        markReady(port)
                     }
                 } else {
-                    misses = 0
+                    val now = System.currentTimeMillis()
+                    if (healthy) {
+                        healthy = false
+                        downSince = now
+                        RuntimeState.update(RuntimeState.Phase.STARTING, getString(R.string.status_restarting))
+                        updateNotification(getString(R.string.status_restarting))
+                    } else if (now - downSince > RESTART_TIMEOUT_MS) {
+                        // The supervisor keeps retrying, but a server that
+                        // never comes back should surface an error instead of
+                        // leaving the splash on "restarting" forever.
+                        fail(getString(R.string.status_stopped))
+                        return@Thread
+                    }
                 }
             }
         }, "runtime-orphan-monitor").apply { isDaemon = true }.start()
@@ -696,6 +723,7 @@ class RuntimeService : Service() {
         private const val STOP_JOIN_MS = 5_000L
         private const val ORPHAN_KILL_GRACE_MS = 2_000L
         private const val ORPHAN_MONITOR_MS = 5_000L
+        private const val RESTART_TIMEOUT_MS = 10 * 60_000L
         private const val MAX_LOG_BYTES = 4L * 1024 * 1024
         private const val LOG_BUFFER_BYTES = 64 * 1024
         private const val DNS_REFRESH_INTERVAL_MS = 3_000L

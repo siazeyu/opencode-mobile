@@ -6,11 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
@@ -22,8 +18,6 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
-import java.io.File
-import java.util.ArrayDeque
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -42,7 +36,6 @@ object MonitorTheme {
 }
 
 data class SystemSnapshot(
-    val cpuPercent: Float?,
     val memoryUsed: Long,
     val memoryTotal: Long,
     val storageUsed: Long,
@@ -57,21 +50,17 @@ data class SystemSnapshot(
 )
 
 /**
- * Small, permission-free device monitor. CPU comes from /proc/stat deltas,
- * memory from ActivityManager, storage from StatFs, battery from the sticky
- * BATTERY_CHANGED broadcast and the network from ConnectivityManager.
+ * Small, permission-free device monitor. Memory comes from ActivityManager,
+ * storage from StatFs, battery from the sticky BATTERY_CHANGED broadcast and
+ * the network from ConnectivityManager.
  */
 class SystemMonitor(private val context: Context) {
-
-    private var lastCpuTotal = 0L
-    private var lastCpuIdle = 0L
 
     fun snapshot(): SystemSnapshot {
         val memory = memory()
         val storage = storage()
         val battery = battery()
         return SystemSnapshot(
-            cpuPercent = cpu(),
             memoryUsed = memory.first,
             memoryTotal = memory.second,
             storageUsed = storage.first,
@@ -85,21 +74,6 @@ class SystemMonitor(private val context: Context) {
             uptimeMs = SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()
         )
     }
-
-    private fun cpu(): Float? = runCatching {
-        val line = File("/proc/stat").bufferedReader().use { it.readLine() } ?: return null
-        val parts = line.trim().split(Regex("\\s+")).drop(1)
-            .mapNotNull { it.toLongOrNull() }
-        if (parts.size < 4) return null
-        val idle = parts[3] + (parts.getOrNull(4) ?: 0L)
-        val total = parts.sum()
-        val deltaTotal = total - lastCpuTotal
-        val deltaIdle = idle - lastCpuIdle
-        lastCpuTotal = total
-        lastCpuIdle = idle
-        if (deltaTotal <= 0L) return null
-        ((deltaTotal - deltaIdle).toFloat() / deltaTotal * 100f).coerceIn(0f, 100f)
-    }.getOrNull()
 
     private fun memory(): Pair<Long, Long> = runCatching {
         val manager = context.getSystemService(ActivityManager::class.java)
@@ -199,13 +173,11 @@ class MonitorPanel(
     private val statusDot = View(context)
     private val statusText = TextView(context)
     private val statusDetail = TextView(context)
-    private val cpuValue = TextView(context)
     private val memoryValue = TextView(context)
     private val storageValue = TextView(context)
     private val batteryValue = TextView(context)
     private val networkValue = TextView(context)
     private val uptimeValue = TextView(context)
-    private val sparkline = SparklineView(context)
     private val memoryBar = MeterView(context)
     private val storageBar = MeterView(context)
 
@@ -223,11 +195,7 @@ class MonitorPanel(
 
         addView(header())
         addView(statusCard(), margin(top = 12))
-        addView(metricHeader("CPU", cpuValue), margin(top = 16))
-        addView(sparkline, LayoutParams(LayoutParams.MATCH_PARENT, dp(46)).also {
-            it.topMargin = dp(6)
-        })
-        addView(metricHeader("内存", memoryValue), margin(top = 14))
+        addView(metricHeader("内存", memoryValue), margin(top = 16))
         addView(memoryBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(6)).also {
             it.topMargin = dp(7)
         })
@@ -261,9 +229,6 @@ class MonitorPanel(
             snapshot.runtimeMessage.isNotBlank() -> snapshot.runtimeMessage
             else -> "本地运行时"
         }
-
-        cpuValue.text = snapshot.cpuPercent?.let { "${it.roundToInt()}%" } ?: "—"
-        sparkline.push(snapshot.cpuPercent)
 
         memoryValue.text = if (snapshot.memoryTotal > 0) {
             "${SystemMonitor.formatBytes(snapshot.memoryUsed)} / ${SystemMonitor.formatBytes(snapshot.memoryTotal)}"
@@ -434,78 +399,5 @@ class MeterView(context: Context) : View(context) {
             fill.color = fillColor
             canvas.drawRoundRect(0f, 0f, w, h, radius, radius, fill)
         }
-    }
-}
-
-/** Compact CPU history graph with a soft gradient fill. */
-class SparklineView(context: Context) : View(context) {
-
-    private val density = resources.displayMetrics.density
-    private val values = ArrayDeque<Float>()
-    private val maxPoints = 64
-    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.7f * density
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val area = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val grid = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = density
-        color = 0x14FFFFFF
-    }
-    private val rect = RectF()
-
-    fun push(percent: Float?) {
-        if (percent == null) return
-        if (values.size >= maxPoints) values.removeFirst()
-        values.addLast(percent.coerceIn(0f, 100f))
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        val top = h * 0.12f
-        val bottom = h * 0.88f
-        canvas.drawLine(0f, top, w, top, grid)
-        canvas.drawLine(0f, (top + bottom) / 2f, w, (top + bottom) / 2f, grid)
-        canvas.drawLine(0f, bottom, w, bottom, grid)
-
-        if (values.isEmpty()) return
-        val step = if (values.size <= 1) w else w / (values.size - 1)
-        val path = Path()
-        values.forEachIndexed { index, value ->
-            val x = index * step
-            val y = bottom - (bottom - top) * (value / 100f)
-            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-
-        val shader = LinearGradient(0f, 0f, w, 0f, MonitorTheme.BLUE, MonitorTheme.ACCENT, Shader.TileMode.CLAMP)
-        line.shader = shader
-        canvas.drawPath(path, line)
-
-        val lastX = (values.size - 1) * step
-        val lastY = bottom - (bottom - top) * (values.last() / 100f)
-        val fillPath = Path(path).apply {
-            lineTo(lastX, bottom)
-            lineTo(0f, bottom)
-            close()
-        }
-        area.shader = LinearGradient(
-            0f, top, 0f, bottom,
-            intArrayOf(0x334ADE80, 0x004ADE80),
-            null,
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawPath(fillPath, area)
-        line.shader = null
-        canvas.drawCircle(lastX, lastY, 2.4f * density, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = MonitorTheme.ACCENT
-        })
     }
 }

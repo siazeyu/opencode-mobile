@@ -4,7 +4,7 @@ import android.content.Context
 import java.io.File
 
 /**
- * Builds the proot invocation that starts the guest runtime.
+ * Builds proot invocations for the guest runtime and the debug terminal.
  *
  * proot itself is executed from the APK's native library directory (the only
  * place Android lets an app exec binaries from when targetSdk >= 29). The guest
@@ -23,6 +23,34 @@ class ProotLauncher(private val context: Context) {
     fun isReady(): Boolean = proot.isFile && loader.isFile && rootfs.isDirectory
 
     fun command(port: Int, password: String): List<String> {
+        check(port in 1024..65535) { "端口不合法：$port" }
+        check(password.isNotBlank()) { "UI 密码为空" }
+        return baseCommand() + listOf("-w", RUNTIME_WORKDIR, RUNTIME_ENTRYPOINT)
+    }
+
+    /**
+     * Runs one command in the same bind-mounted guest, without waiting for the
+     * OpenChamber server. Used by the floating debug terminal; the wrapper
+     * reports the working directory and exit status so the panel can keep `cd`
+     * state between commands.
+     */
+    fun shellCommand(command: String, cwd: String): List<String> {
+        check(command.isNotBlank()) { "命令不能为空" }
+        val workdir = cwd.takeIf { it.startsWith("/") } ?: RUNTIME_WORKDIR
+        val script = buildString {
+            append("cd ").append(shellQuote(workdir))
+                .append(" 2>/dev/null || cd ").append(RUNTIME_WORKDIR).append('\n')
+            append("{\n")
+            append(command)
+            append("\n}\n")
+            append("__ocm_status=\$?\n")
+            append("printf '\\n").append(SHELL_PWD_MARKER).append("%s\\n' \"\$PWD\"\n")
+            append("printf '").append(SHELL_STATUS_MARKER).append("%s\\n' \"\$__ocm_status\"\n")
+        }
+        return baseCommand() + listOf("-w", RUNTIME_WORKDIR, "/bin/bash", "-lc", script)
+    }
+
+    private fun baseCommand(): List<String> {
         check(proot.isFile) { "缺少 proot 原生库：${proot.absolutePath}" }
         check(loader.isFile) { "缺少 proot loader：${loader.absolutePath}" }
         check(rootfs.isDirectory) { "运行时尚未解压：${rootfs.absolutePath}" }
@@ -79,10 +107,6 @@ class ProotLauncher(private val context: Context) {
             args += listOf("-b", "${host.absolutePath}:${mount.guestPath}")
         }
 
-        args += listOf("-w", "/root/workspace", "/usr/local/bin/oc-runtime")
-
-        check(port in 1024..65535) { "端口不合法：$port" }
-        check(password.isNotBlank()) { "UI 密码为空" }
         return args
     }
 
@@ -94,7 +118,8 @@ class ProotLauncher(private val context: Context) {
             "PROOT_LOADER" to loader.absolutePath,
             "LD_LIBRARY_PATH" to nativePath,
             "HOME" to "/root",
-            "PATH" to "/opt/node/bin:/opt/opencode/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH" to "/opt/opencode/bin:/opt/node/bin:/opt/opencode/lib/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "NPM_CONFIG_PREFIX" to "/opt/opencode",
             "TERM" to "xterm-256color",
             "LANG" to "C.UTF-8",
             "LC_ALL" to "C.UTF-8",
@@ -110,4 +135,16 @@ class ProotLauncher(private val context: Context) {
 
     fun rootfsDir(): File = rootfs
     fun workspaceDir(): File = workspace
+
+    companion object {
+        const val RUNTIME_ENTRYPOINT = "/usr/local/bin/oc-runtime"
+        const val RUNTIME_WORKDIR = "/root/workspace"
+
+        /** Markers the debug shell wrapper appends after every command. */
+        const val SHELL_PWD_MARKER = "__OCM_PWD__"
+        const val SHELL_STATUS_MARKER = "__OCM_STATUS__"
+
+        /** Quotes one argument for a POSIX shell script. */
+        fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+    }
 }

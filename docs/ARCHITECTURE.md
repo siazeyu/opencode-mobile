@@ -76,10 +76,12 @@ libproot.so --link2symlink --kill-on-exit -0 \
 
 ```
 /opt/node/                        Node.js v24.23.0（含 npm，去掉 include/docs）
-/opt/opencode/node_modules/       @opencode/cli@2.4.3 + @openchamber/web@2.8.2
-  @opencode/cli-linux-arm64/bin/opencode   唯一保留的 CLI 二进制
-  @opencode/cli/bin/opencode.exe -> ../../cli-linux-arm64/bin/opencode
-/usr/local/bin/{node,opencode,openchamber,oc-runtime}
+/opt/node/etc/npmrc               prefix=/opt/opencode（全局安装落在运行时里）
+/opt/opencode/lib/node_modules/   @opencode/cli@2.4.3 + @openchamber/web@2.8.2
+  @opencode/cli-linux-arm64/bin/opencode   指向下者的相对符号链接
+  @opencode/cli/bin/opencode.exe           真实文件（唯一一份 CLI 二进制）
+/opt/opencode/bin/                 npm 全局 bin（opencode、openchamber）与 npm 包装脚本
+/usr/local/bin/{node,opencode,openchamber,oc-runtime,systemd-run,systemctl}
 /usr/bin/{git,rg,curl,python3,jq,...}   Ubuntu noble 包（apt 直接解包进 rootfs）
 /etc/ssl/certs/ca-certificates.crt      合并自 /usr/share/ca-certificates
 /etc/ld.so.cache                        由宿主 ldconfig -r 生成
@@ -87,6 +89,32 @@ libproot.so --link2symlink --kill-on-exit -0 \
 /root/workspace/                   agent 默认工作目录（对应 App 的 files/workspace）
 /root/storage/                     手机共享存储挂载点（授权后才有内容）
 ```
+
+### 4.0 运行时内更新
+
+OpenCode 和 OpenChamber 都通过 `npm install -g` 自更新，所以运行时目录必须长得像
+一份正常的 npm 全局安装：
+
+* npm 全局 prefix 是 `/opt/opencode`（`/opt/node/etc/npmrc` 与
+  `NPM_CONFIG_PREFIX` 双重保证），包在 `lib/node_modules`，可执行文件在 `bin`。
+* `@opencode/cli/bin/opencode.exe` 必须是**真实文件**（构建时把平台包里的二进制
+  移到这里，平台包里的名字改为相对符号链接，只保留一份，不额外占空间）。
+  `opencode upgrade` 从可执行文件的真实路径推断安装方式；若它是指向
+  `@opencode/cli-linux-arm64` 的符号链接，会报
+  `Could not detect the installation method`。proot 的 `--link2symlink` 会把
+  `npm install -g` 时 postinstall 创建的硬链接变成符号链接，因此
+  `/opt/opencode/bin/npm` 是一个包装脚本：安装 `@opencode/cli` 时加上
+  `--ignore-scripts`，再把 `@opencode/cli-linux-arm64` 里的真实二进制重命名到
+  `bin/opencode.exe`（平台包里的名字改为指回它的符号链接，只保留一份 270 MB 文件）。
+* OpenChamber 以 `--foreground` 运行时默认拒绝网页自更新（要求有 systemd/launchd）。
+  guest 没有 systemd，因此 `oc-runtime` 设置 `INVOCATION_ID`，并提供
+  `systemd-run`/`systemctl` 垫片：`systemd-run` 把更新脚本排到
+  `/run/openchamber/update-request.sh`，`oc-runtime` 的监督循环在旧服务仍在线时
+  执行 `npm install -g`，完成后停掉旧服务并启动新版本（脚本里的 `systemctl restart`
+  由垫片接受）。这样更新期间 proot 的根进程始终存活
+  （proot 带 `--kill-on-exit`，根进程一退所有子进程都会被清理），WebView 也只需要
+  熬过一次短暂重启。
+* 监督循环同时负责普通崩溃后的重启。
 
 裁剪策略：只保留 `linux-arm64`（glibc）一份 CLI；删除 musl / windows / darwin 变体、
 `@types`、`.map`、npm 包的 `test`/`tests`/`__tests__`、Python 自带的回归测试、
@@ -252,7 +280,7 @@ Android 只允许同签名的 APK 覆盖安装。签名不同会直接失败，�
    `CookieManager`（在 UI 线程），再 `loadUrl`；
 8. WebView 显示 OpenChamber，终端/文件/会话全部走同一条回环连接。
 
-## 7. 悬浮菜单、磁盘映射与退出确认
+## 7. 悬浮菜单、应用更新、磁盘映射与退出确认
 
 ### 7.1 悬浮菜单
 
@@ -265,10 +293,59 @@ Android 只允许同签名的 APK 覆盖安装。签名不同会直接失败，�
 * 位置：菜单按球体在左/右半区决定出现在另一侧，并 clamp 在安全边距内；
 * 窗口尺寸变化（输入法、分屏）时 `addOnLayoutChangeListener` 重新 clamp，菜单跟随移动。
 
-菜单项：磁盘映射、权限、查看日志（读 `files/logs/runtime.log` 末尾 40 000 字符）、
-重新加载页面、重启运行时、退出。
+菜单项：终端、系统监控、检查更新、磁盘映射、权限、查看日志（读
+`files/logs/runtime.log` 末尾 40 000 字符）、重新加载页面、重启运行时、退出。
 
-### 7.2 磁盘映射
+调试终端（`TerminalPanel`）与 Web UI 完全独立：
+
+* 运行环境模式用 `ProotLauncher.shellCommand()` 启动一次
+  `proot … /bin/bash -lc '<命令>'`，命令结尾追加 `$PWD` / 退出码标记，面板据此保留
+  `cd` 状态；
+* 运行时尚未就绪时退到 `/system/bin/sh`，可在 Web UI 启动前检查文件、查看日志；
+* 每次只执行一条命令，可停止；终止调试 proot 时 `--kill-on-exit` 会带走 guest 子进程。
+* `RuntimeService.isRuntimeProcess()` 只把命令行里同时出现 rootfs 路径和
+  `/usr/local/bin/oc-runtime` 的 proot 当作运行时孤儿，避免重启时误杀调试终端。
+
+### 7.2 应用更新
+
+更新检查只读取 GitHub 的 `releases/latest`，不经过任何中转服务：
+
+* 自动检查在 Web UI 首次绘制后 1.5 s 触发，24 小时内最多一次；失败不提示，
+  `Prefs.updateCheckedAt` 也只在成功响应后写入，下次启动还能重试；
+* 手动「检查更新」不受 24 小时和「稍后」限制，但同样走后台线程；
+* 版本比较使用语义化版本，不能直接按字符串比较；`UpdateChecker` 同时读取
+  Release 资产里的 APK 和 `SHA256SUMS`（优先用 GitHub 的 asset digest）；
+* 只提示 `versionName` 更高的版本，不自动下载、不自动安装。
+
+下载与断线重连交给系统 `DownloadManager`：
+
+* 目标文件是 App 专属外部目录（`getExternalFilesDir(DIRECTORY_DOWNLOADS)`），
+  不需要存储权限，也不会进入公共下载目录；
+* `DownloadManager` 负责后台继续、HTTP Range 续传、等待网络和通知栏进度；
+  `UpdatePanel` 每 700 ms 查询一次 `downloadId`，关闭卡片不会取消任务；
+* `Prefs` 保存 `downloadId`、版本、URL、文件路径、大小和 SHA-256，进程被杀后
+  重新打开面板仍能恢复；
+* 移动网络先确认，Wi-Fi 直接下载；开始前用 `StatFs` 检查剩余空间；
+* 取消下载会同时 `remove(downloadId)` 并删除半成品文件。
+
+安装前由 `UpdateInstaller` 做三重校验：
+
+1. 文件存在且 SHA-256 与 Release 发布值一致（没有 SHA-256 时至少保留后两项）；
+2. `getPackageArchiveInfo()` 读出的包名必须是 `dev.opencode.mobile`，签名必须与
+   已安装应用一致，避免下载到别的包或换签名包；
+3. 安装包的 `versionCode` 必须大于当前版本，禁止降级。
+
+校验通过后用私有 `UpdateFileProvider` 的内容 URI 启动 `ACTION_VIEW`，并加
+`FLAG_GRANT_READ_URI_PERMISSION`。这里不使用 `DownloadManager` 返回的 URI：
+App 专属外部目录可能得到 `file://`，Android 7+ 会抛 `FileUriExposedException`。
+未授权「安装未知应用」时
+跳转 `ACTION_MANAGE_UNKNOWN_APP_SOURCES`，用 `Prefs.updateAwaitingInstall`
+标记待安装状态；返回后只有权限真的授予才继续，避免在设置页和 App 之间循环。
+
+`AndroidManifest.xml` 因此新增 `REQUEST_INSTALL_PACKAGES`。它只允许本应用发起
+系统安装器，不改变 targetSdk 28 的存储与执行策略。
+
+### 7.3 磁盘映射
 
 数据模型 `DiskMount(name, hostPath)`，guest 路径固定为 `/root/disks/<name>`，
 名称限制 `[A-Za-z0-9._-]{1,32}`（会进入 proot 命令行）。持久化在
@@ -290,14 +367,15 @@ SharedPreferences `mounts`（JSON 数组）。
 之所以不直接挂 SAF URI：proot 只接受真实文件系统路径。targetSdk 28 走旧版存储模型，
 拿到 `READ/WRITE_EXTERNAL_STORAGE` 后这些路径可以直接访问。
 
-### 7.3 退出确认
+### 7.4 退出确认
 
-`onBackPressed()` 的顺序是：先收菜单 → 再 `webView.goBack()` → 最后弹确认框：
+`onBackPressed()` 的顺序是：先关更新/监控/终端面板 → 再收菜单 →
+`webView.goBack()` → 最后弹确认框：
 
 * **后台运行并退出**：`finishAndRemoveTask()`，服务与 proot 继续跑（`START_STICKY`）；
 * **停止并退出**：`RuntimeService.stop()` 后 `finishAndRemoveTask()`，正在执行的命令会中断。
 
-### 7.4 权限面板
+### 7.5 权限面板
 
 菜单 →「权限」逐项显示状态并提供入口：存储（`READ/WRITE_EXTERNAL_STORAGE`）、
 电池优化（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`）、通知
@@ -381,6 +459,9 @@ function sync() {
       （缺 `git` 会让 opencode 的快照/差异功能退化）
 - [ ] `curl -I https://api.github.com` 返回 200（验证 `ca-certificates.crt` 生效）
 - [ ] 悬浮球可拖动，松手吸边并半隐藏；点按展开菜单
+- [ ] 菜单 →「检查更新」能返回「已是最新版本」，断网时只提示检查失败
+- [ ] 下载更新时关闭面板，通知栏继续下载；重新打开面板能恢复进度
+- [ ] 下载完成后 SHA-256 / 签名 / `versionCode` 校验失败会删除安装包并提示
 - [ ] 添加一个目录映射并重启运行时后，guest 里 `/root/disks/<名称>` 能看到文件
 - [ ] 返回键回到底时弹「退出 OpenCode Mobile？」，两个选项行为符合预期
 - [ ] 覆盖安装新版 APK 后，之前的 OpenCode 会话、登录凭据仍在

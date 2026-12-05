@@ -31,16 +31,23 @@
 └─────────────────────────────────────────────┘
 ```
 
-* **终端**：OpenChamber 自带 Web 终端（xterm + node-pty），不额外实现终端 App。
+* **终端**：日常使用 OpenChamber 自带的 Web 终端（xterm + node-pty）；悬浮菜单另有一个
+  原生调试终端，用于在 Web UI 启动前排查运行时问题。
 * **文件**：`files/workspace` 以 bind mount 挂到 guest 的 `/root/workspace`，双向可见。
 * **数据**：guest 的 `/root` 本身也在 rootfs 之外（`files/home`），以 bind mount 挂回 `/root`；
   会话、登录凭据、`~/.config/opencode`、shell 历史都留在那里，升级 APK 或重新解压运行时都不会丢。
 * **手机存储**：授权后把 `/storage/emulated/0` 挂到 guest 的 `/root/storage`，
   并额外建 `/sdcard`、`/storage/emulated/0` 两个软链。
 * **磁盘映射**：可以挑选任意文件夹（含 SD 卡），挂载到 guest 的 `/root/disks/<名称>`。
-* **悬浮菜单**：应用内悬浮球，可拖动、靠边自动半隐藏；展开后是系统监控、磁盘映射、
-  权限、重载页面、重启运行时和退出。
-* **系统监控**：悬浮菜单里实时查看 CPU、内存、存储、电池、网络和运行时状态。
+* **悬浮菜单**：应用内悬浮球，可拖动、靠边自动半隐藏；展开后是调试终端、系统监控、
+  检查更新、磁盘映射、权限、重载页面、重启运行时和退出。
+* **调试终端**：悬浮菜单里直接执行 proot 运行环境内的命令，不依赖 Web UI 启动完成；
+  首次解压完成前可先用 Android 终端查看启动日志。
+* **系统监控**：悬浮菜单里实时查看内存、存储、电池、网络和运行时状态。
+* **应用更新**：每天在后台检查 GitHub Release，发现新版本时显示非强制更新卡片；
+  `DownloadManager` 负责进度通知、断线重连和后台下载，安装前校验 SHA-256、签名与版本。
+* **运行时内更新**：OpenChamber 网页里的 OpenChamber / OpenCode 更新按钮可直接使用；
+  运行时按 npm 全局安装布局打包，更新会写回正在运行的副本，并由入口脚本重启服务。
 * **退出**：返回键到底时二次确认，选择「后台运行并退出」或「停止并退出」。
 * **网络**：Web UI 只监听 `127.0.0.1` 的随机高端口，使用每次安装随机生成的 32 字节密码。
 
@@ -58,12 +65,16 @@
 | 横屏 + 输入法不闪烁 | ✅ 见下文 |
 | WebView 渲染进程崩溃自恢复（黑屏） | ✅ 自动重建并重新登录 |
 | 应用内悬浮球（可拖动、靠边隐藏） | ✅ 长按后拖动，松手自动吸附边缘 |
-| 系统监控（CPU / 内存 / 存储 / 电池 / 网络） | ✅ 悬浮菜单内实时刷新 |
+| 悬浮调试终端 | ✅ proot 运行环境，或未就绪时的 Android 终端 |
+| 系统监控（内存 / 存储 / 电池 / 网络） | ✅ 悬浮菜单内实时刷新 |
+| 应用内检查更新 | ✅ 每日自动检查、手动检查、后台下载、断点/断线重连 |
+| 更新包完整性校验 | ✅ SHA-256 + APK 签名 + `versionCode` |
 | 自定义目录映射（`/root/disks/<名称>`） | ✅ 支持内部存储与 SD 卡 |
 | 退出二次确认（后台继续 / 停止） | ✅ |
 | 升级应用保留数据（会话、凭据、工作区） | ✅ `/root` 与 `workspace` 都在 rootfs 之外 |
+| OpenChamber / OpenCode 运行时内自更新 | ✅ 网页按钮直接更新，入口脚本负责重启 |
 | arm64 | ✅ 唯一目标架构 |
-| 在线更新运行时 | ❌ 未实现（可自行替换 assets） |
+| 在线更新内置运行时（Ubuntu/Node） | ❌ 未实现（可自行替换 assets） |
 
 ## 关于输入法闪烁
 
@@ -131,10 +142,13 @@ Gradle、打包脚本与发布文档都读它。
    `UBUNTU_SNAPSHOT`；
 4. `npm ci` 安装 `@opencode/cli@2.4.3` 与 `@openchamber/web@2.8.2`，依赖树由
    `scripts/runtime/package-lock.json` 固定（不再随构建时间漂移）；
-5. 只保留 arm64 的 opencode 二进制（`opencode.exe` 改成指向它的软链）；
-6. 删掉文档、缓存、其它架构的二进制、TypeScript 类型声明，并 strip Node 的调试符号；
-7. 生成 `/usr/local/bin/oc-runtime` 入口；
-8. 以 `tar --sort=name --mtime=@0 --owner=0 --group=0` + `xz -T1 -3` 打成
+5. 只保留 arm64 的 opencode 二进制（`opencode.exe` 是真实文件，平台包里的名字
+   改为指向它的相对符号链接，不是重复的 270 MB 副本）；
+6. 按 npm 全局安装布局放到 `/opt/opencode/lib/node_modules` 与 `/opt/opencode/bin`，
+   并让 npm 的全局 prefix 指向 `/opt/opencode`；
+7. 删掉文档、缓存、其它架构的二进制、TypeScript 类型声明，并 strip Node 的调试符号；
+8. 生成 `/usr/local/bin/oc-runtime` 入口与 `systemd-run`/`systemctl` 垫片；
+9. 以 `tar --sort=name --mtime=@0 --owner=0 --group=0` + `xz -T1 -3` 打成
    `runtime-arm64.tar.xz`，并写入 `runtime-version.txt`（sha256）。
 
 > 归档元数据（顺序、时间、属主）已归一化，xz 也固定单线程，因此在同一套
@@ -275,7 +289,18 @@ git push origin main
 | 拖动 | 跟随手指移动，松手后吸附到最近的一侧，并半移出屏幕（透明度 55%） |
 | 点按 | 展开菜单；若处于隐藏态，会先滑回屏幕内 |
 | 再点按 / 点空白处 | 收起菜单 |
-| 菜单项 | 系统监控、磁盘映射、权限、查看日志、重新加载页面、重启运行时、退出 |
+| 菜单项 | 终端、系统监控、检查更新、磁盘映射、权限、查看日志、重新加载页面、重启运行时、退出 |
+
+### 调试终端
+
+菜单 →「终端」打开一个原生调试面板，不必等 Web UI 和 OpenChamber 服务启动：
+
+| 模式 | 行为 |
+| --- | --- |
+| 运行环境 | 通过 proot 在 `/root/workspace` 里执行一条 `bash -lc` 命令；`cd` 会保留到下一次输入 |
+| Android | 首次解压尚未完成时自动使用；在 App 私有目录运行 `/system/bin/sh`，可查看启动日志 |
+
+命令一次执行一条，运行中可点「停止」结束；面板右上角可手动切换模式，关闭面板会停止当前命令。
 
 ### 系统监控
 
@@ -283,7 +308,6 @@ git push origin main
 
 | 指标 | 来源 |
 | --- | --- |
-| CPU | `/proc/stat` 前后两次采样的差值 |
 | 内存 | `ActivityManager.MemoryInfo` |
 | 存储 | `StatFs(filesDir)` |
 | 电池 | 粘性 `ACTION_BATTERY_CHANGED`（电量、充电状态、温度） |
@@ -292,6 +316,26 @@ git push origin main
 | 运行时长 | 进程启动至今 |
 
 点卡片外的遮罩、卡片右上角 `✕` 或返回键即可关闭；关闭后停止采样。
+
+### 应用更新
+
+菜单 →「检查更新」打开原生更新卡片，也可以在 Web UI 首次绘制后自动检查
+（24 小时内只查一次）：
+
+* 有新版本时显示版本号、安装包大小、Release 说明和「下载更新 / 稍后」；
+  不强制更新，点「稍后」后同一版本不再自动提示，手动检查仍可看到；
+* 下载使用系统 `DownloadManager`，进度显示在卡片和通知栏；关闭卡片或切到后台
+  都会继续下载；
+* 网络中断时由 `DownloadManager` 等待网络并自动继续；面板重新打开会从
+  `DownloadManager` 恢复当前进度；
+* 移动网络下先确认再下载，Wi-Fi 下直接下载；下载前检查剩余空间；
+* 下载完成后校验 SHA-256（来自 GitHub 资产 digest 或 `SHA256SUMS`）、APK 签名
+  和 `versionCode`，通过后才把内容 URI 交给系统安装器；
+* 首次安装需要允许「安装未知应用」，从系统设置返回后会自动继续；
+* 更新下载放在 App 专属外部目录，不需要存储权限，也不会出现在公共下载目录。
+
+> 应用更新只替换 APK；`files/home`、`files/workspace` 等运行时数据仍保留，
+> 与覆盖安装的保留行为一致。
 
 ### 磁盘映射
 
@@ -354,6 +398,8 @@ WebView 回到底时按返回键：
   网页不能借此触发任意 Intent；
 * 密码为 32 字节随机 Base64URL，端口为随机高端口，均存在 App 私有 SharedPreferences；
 * `network_security_config` 只对 `127.0.0.1` / `localhost` 放行明文，**不信任用户 CA**；
+* 应用更新只接受 HTTPS 下载地址，安装前校验 SHA-256、APK 签名和 `versionCode`；
+  `REQUEST_INSTALL_PACKAGES` 仅用于把校验后的内容 URI 交给系统安装器；
 * 解压器拒绝 `..` 路径、越界硬链接，以及解析后落在 rootfs 之外的软链接；归档中的
   绝对软链接会改写成 rootfs 内的相对链接，清理旧运行时也不会跟随软链接删除目标；
 * 发布工作流要求 `versionCode` 严格递增，并核对 APK 的版本与 `version.properties`
@@ -375,6 +421,8 @@ WebView 回到底时按返回键：
   输入产生相同归档，但仍受宿主工具链版本影响。
 * **运行时升级会重建 rootfs**（`files/runtime/rootfs`），在 guest 里用
   `apt install`、`npm -g`、`pip install` 装进 `/usr`、`/opt`、`/etc` 的东西会丢失。
+  OpenChamber / OpenCode 的网页自更新会写入 `/opt/opencode`，因此在下一次 APK
+  内置运行时变化前一直有效，之后会被重新解压的版本覆盖。
   需要长期保留的内容请放在 `$HOME`（`/root`）、工作区，或写进运行时构建脚本。
 * proot **不是安全沙箱**：guest 里的进程仍以应用 uid 运行，也不隔离网络与其它
   App。请只运行可信的代码；回环 Web UI 虽然使用随机端口与 256 位密码，同设备的

@@ -67,6 +67,67 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_ASSET_VERSION, "") ?: ""
         set(value) = sp.edit().putString(KEY_ASSET_VERSION, value).apply()
 
+    /** Last successful GitHub release lookup, used to throttle the daily check. */
+    var updateCheckedAt: Long
+        get() = sp.getLong(KEY_UPDATE_CHECKED_AT, 0L)
+        set(value) = sp.edit().putLong(KEY_UPDATE_CHECKED_AT, value).apply()
+
+    /** Version the user chose to skip in an automatic prompt. Manual checks ignore it. */
+    var ignoredUpdateVersion: String
+        get() = sp.getString(KEY_IGNORED_UPDATE, "") ?: ""
+        set(value) = sp.edit().putString(KEY_IGNORED_UPDATE, value).apply()
+
+    /**
+     * Current DownloadManager id. A negative value means no update download is
+     * pending; the remaining fields describe the asset so the panel can be
+     * rebuilt after the process was killed.
+     */
+    var updateDownloadId: Long
+        get() = sp.getLong(KEY_UPDATE_DOWNLOAD_ID, -1L)
+        set(value) = sp.edit().putLong(KEY_UPDATE_DOWNLOAD_ID, value).apply()
+
+    var updateVersionName: String
+        get() = sp.getString(KEY_UPDATE_VERSION, "") ?: ""
+        set(value) = sp.edit().putString(KEY_UPDATE_VERSION, value).apply()
+
+    var updateApkUrl: String
+        get() = sp.getString(KEY_UPDATE_APK_URL, "") ?: ""
+        set(value) = sp.edit().putString(KEY_UPDATE_APK_URL, value).apply()
+
+    var updateApkPath: String
+        get() = sp.getString(KEY_UPDATE_APK_PATH, "") ?: ""
+        set(value) = sp.edit().putString(KEY_UPDATE_APK_PATH, value).apply()
+
+    var updateSha256: String
+        get() = sp.getString(KEY_UPDATE_SHA256, "") ?: ""
+        set(value) = sp.edit().putString(KEY_UPDATE_SHA256, value).apply()
+
+    var updateApkSize: Long
+        get() = sp.getLong(KEY_UPDATE_APK_SIZE, 0L)
+        set(value) = sp.edit().putLong(KEY_UPDATE_APK_SIZE, value).apply()
+
+    var updateReleaseUrl: String
+        get() = sp.getString(KEY_UPDATE_RELEASE_URL, "") ?: ""
+        set(value) = sp.edit().putString(KEY_UPDATE_RELEASE_URL, value).apply()
+
+    /** Set while the system "install unknown apps" settings page is open. */
+    var updateAwaitingInstall: Boolean
+        get() = sp.getBoolean(KEY_UPDATE_AWAITING_INSTALL, false)
+        set(value) = sp.edit().putBoolean(KEY_UPDATE_AWAITING_INSTALL, value).apply()
+
+    fun clearUpdateDownload() {
+        sp.edit()
+            .remove(KEY_UPDATE_DOWNLOAD_ID)
+            .remove(KEY_UPDATE_VERSION)
+            .remove(KEY_UPDATE_APK_URL)
+            .remove(KEY_UPDATE_APK_PATH)
+            .remove(KEY_UPDATE_SHA256)
+            .remove(KEY_UPDATE_APK_SIZE)
+            .remove(KEY_UPDATE_RELEASE_URL)
+            .remove(KEY_UPDATE_AWAITING_INSTALL)
+            .apply()
+    }
+
     companion object {
         private val LOCK = Any()
         private const val KEY_PORT = "port"
@@ -74,5 +135,15 @@ class Prefs(context: Context) {
         private const val KEY_STORAGE_ASKED = "storage_asked"
         private const val KEY_STORAGE_MOUNTED = "storage_mounted"
         private const val KEY_ASSET_VERSION = "asset_version"
+        private const val KEY_UPDATE_CHECKED_AT = "update_checked_at"
+        private const val KEY_IGNORED_UPDATE = "ignored_update_version"
+        private const val KEY_UPDATE_DOWNLOAD_ID = "update_download_id"
+        private const val KEY_UPDATE_VERSION = "update_version"
+        private const val KEY_UPDATE_APK_URL = "update_apk_url"
+        private const val KEY_UPDATE_APK_PATH = "update_apk_path"
+        private const val KEY_UPDATE_SHA256 = "update_sha256"
+        private const val KEY_UPDATE_APK_SIZE = "update_apk_size"
+        private const val KEY_UPDATE_RELEASE_URL = "update_release_url"
+        private const val KEY_UPDATE_AWAITING_INSTALL = "update_awaiting_install"
     }
 }

@@ -3,6 +3,40 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- 悬浮菜单新增「终端」：原生调试面板可在 proot 运行环境内直接执行命令，不依赖
+  Web UI / OpenChamber 服务启动；rootfs 未就绪时自动使用 Android 终端，方便查看
+  启动日志。支持保留 `cd`、停止当前命令与手动切换模式。
+- 悬浮菜单新增「检查更新」：每 24 小时在页面加载后自动检查 GitHub Release，也可
+  手动检查；发现新版本时显示非强制更新卡片。下载使用 `DownloadManager`，支持通知栏
+  进度、后台下载和断线/断网自动重连，重新打开面板可恢复进度；移动网络先确认。
+- 更新安装前校验 SHA-256、APK 签名与 `versionCode`，未授权「安装未知应用」时会
+  跳转系统设置并在返回后继续。
+
+### 变更
+
+- 系统监控移除 CPU 采样与曲线，只保留内存、存储、电池、网络、运行时状态和运行时长。
+- 运行时改为标准 npm 全局布局：包放在 `/opt/opencode/lib/node_modules`，可执行文件
+  在 `/opt/opencode/bin`，npm 全局 prefix 指向 `/opt/opencode`。OpenChamber 网页里的
+  OpenChamber / OpenCode 更新现在会写回正在运行的副本。
+
+### 修复
+
+- 修复运行时内 OpenChamber 与 OpenCode 更新失败：`opencode upgrade` 此前从
+  `/opt/opencode/node_modules` 启动，无法识别 npm 安装方式；`npm install -g` 又会
+  装到 `/opt/node`，更新不到正在运行的副本。现在两者都落在 `/opt/opencode`。
+- `@opencode/cli/bin/opencode.exe` 必须是真实文件；proot 的 `--link2symlink` 会把
+  postinstall 的硬链接变成符号链接。构建时把平台包里的二进制移到
+  `bin/opencode.exe`，平台包里的名字改为指向它的相对符号链接；`/opt/opencode/bin/npm`
+  在运行时安装 OpenCode 时也跳过 postinstall 并做同样的重命名，后续
+  `opencode upgrade` 才能继续识别 npm 安装方式。
+- OpenChamber 以 `--foreground` 启动时会拒绝网页自更新（要求 systemd/launchd）。
+  入口脚本现在提供 `systemd-run`/`systemctl` 垫片并监督服务重启，更新期间 proot
+  根进程保持存活。
+
 ## [0.1.2] - 2026-12-02
 
 ### 新增

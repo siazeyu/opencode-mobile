@@ -18,7 +18,7 @@ mkdir -p "$WORK/rootfs" "$WORK/bin" "$WORK/home" "$WORK/ws"
 tar -xJf "$ASSET" -C "$WORK/rootfs" -m
 
 R="$WORK/rootfs"
-printf '#!/bin/sh\nexec %s/opt/opencode/node_modules/@opencode/cli/bin/opencode.exe "$@"\n' "$R" \
+printf '#!/bin/sh\nexec %s/opt/opencode/lib/node_modules/@opencode/cli/bin/opencode.exe "$@"\n' "$R" \
   > "$WORK/bin/opencode"
 chmod +x "$WORK/bin/opencode"
 
@@ -28,7 +28,7 @@ echo "==> versions"
 
 echo "==> node-pty"
 "$R/opt/node/bin/node" -e "
-const pty = require('$R/opt/opencode/node_modules/node-pty');
+const pty = require('$R/opt/opencode/lib/node_modules/node-pty');
 const p = pty.spawn('/bin/bash', ['-lc', 'echo pty-ok'], {});
 p.onData(d => process.stdout.write(d));
 p.onExit(e => process.exit(e.exitCode));
@@ -41,11 +41,11 @@ env -i \
   HOME="$WORK/home" \
   TERM=xterm-256color \
   LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-  OPENCODE_BINARY="$R/opt/opencode/node_modules/@opencode/cli-linux-arm64/bin/opencode" \
+  OPENCODE_BINARY="$R/opt/opencode/lib/node_modules/@opencode/cli/bin/opencode.exe" \
   OPENCHAMBER_OPENCODE_CWD="$WORK/ws" \
   OPENCODE_DIRECTORY="$WORK/ws" \
   "$R/opt/node/bin/node" \
-  "$R/opt/opencode/node_modules/@openchamber/web/bin/cli.js" \
+  "$R/opt/opencode/lib/node_modules/@openchamber/web/bin/cli.js" \
   serve --foreground --host 127.0.0.1 --port "$OC_PORT" --ui-password="$PASSWORD" \
   > "$WORK/serve.log" 2>&1 &
 PID=$!

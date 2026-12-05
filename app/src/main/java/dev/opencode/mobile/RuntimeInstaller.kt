@@ -38,7 +38,7 @@ class RuntimeInstaller(private val context: Context) {
         if (version.isBlank()) return false
         if (readyMarker.readText().trim() != version) return false
         return File(rootfsDir, "usr/local/bin/oc-runtime").isFile &&
-            File(rootfsDir, "opt/opencode/node_modules/@openchamber/web").isDirectory
+            File(rootfsDir, "opt/opencode/lib/node_modules/@openchamber/web").isDirectory
     }
 
     /** Value of assets/runtime-version.txt; the UI uses it to drop a stale WebView cache. */
