@@ -223,7 +223,7 @@ APK 内的 `versionName`/`versionCode` 与 `version.properties` 一致。
 # 1. 改 version.properties（versionCode 必须递增）并更新 CHANGELOG
 # 2. 提交并推送
 git add -A
-git commit -m "Release 0.1.2"
+git commit -m "Release 0.1.3"
 git push origin main
 ```
 
